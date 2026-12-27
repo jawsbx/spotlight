@@ -1,11 +1,35 @@
+import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { defineConfig } from 'vite';
+import basicSsl from '@vitejs/plugin-basic-ssl';
 import react from '@vitejs/plugin-react';
+import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
+
+function resolveCustomHttps() {
+  const keyPath = process.env.HTTPS_KEY_PATH || resolve(import.meta.dirname, '.certs/key.pem');
+  const certPath = process.env.HTTPS_CERT_PATH || resolve(import.meta.dirname, '.certs/cert.pem');
+  if (existsSync(keyPath) && existsSync(certPath)) {
+    return {
+      key: readFileSync(keyPath),
+      cert: readFileSync(certPath),
+    };
+  }
+  return undefined;
+}
+
+const customHttps = resolveCustomHttps();
 
 export default defineConfig({
   plugins: [
     react(),
+    ...(customHttps
+      ? []
+      : [
+          basicSsl({
+            name: 'spotlight-local',
+            domains: ['localhost', '127.0.0.1'],
+          }),
+        ]),
     VitePWA({
       registerType: 'autoUpdate',
       includeAssets: ['icons/icon.svg'],
@@ -57,6 +81,16 @@ export default defineConfig({
       },
     }),
   ],
+  server: {
+    host: true,
+    port: 5173,
+    https: customHttps ?? {},
+  },
+  preview: {
+    host: true,
+    port: 4173,
+    https: customHttps ?? {},
+  },
   build: {
     rollupOptions: {
       input: {

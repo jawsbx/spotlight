@@ -144,7 +144,7 @@ export function SettingsDrawer({
               <div className="setting-label">
                 <strong>Spotify App Client ID (PKCE)</strong>
                 <span>
-                  Create a free app at developer.spotify.com and add this Redirect URI:
+                  Create a free app at developer.spotify.com and add this HTTPS Redirect URI:
                 </span>
               </div>
 
@@ -165,6 +165,14 @@ export function SettingsDrawer({
                   {copiedUri ? <Check size={15} /> : <Copy size={15} />}
                 </button>
               </div>
+
+              {(window.location.protocol !== 'https:' || window.location.hostname === 'localhost') && (
+                <span style={{ fontSize: '0.72rem', color: 'var(--sp-highlight)', lineHeight: 1.4 }}>
+                  Tip: Spotify requires an HTTPS URL (or <code>127.0.0.1</code> loopback instead of{' '}
+                  <code>localhost</code>). Open Spotlight at{' '}
+                  <code>https://127.0.0.1:{window.location.port || '5173'}/</code> for smooth login.
+                </span>
+              )}
 
               <input
                 id="spotify-client-id-input"
