@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <radialGradient id="bg" cx="35%" cy="30%" r="80%">
+      <stop offset="0%" stop-color="#2b1e16" />
+      <stop offset="60%" stop-color="#110e0d" />
+      <stop offset="100%" stop-color="#070708" />
+    </radialGradient>
+    <linearGradient id="ring" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ff9b54" />
+      <stop offset="50%" stop-color="#f25c3b" />
+      <stop offset="100%" stop-color="#ffd166" />
+    </linearGradient>
+    <radialGradient id="beam" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#ffba6b" stop-opacity="0.95" />
+      <stop offset="55%" stop-color="#e86a33" stop-opacity="0.35" />
+      <stop offset="100%" stop-color="#e86a33" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+  <rect width="512" height="512" rx="116" fill="url(#bg)" />
+  <circle cx="256" cy="256" r="186" fill="url(#beam)" opacity="0.55" />
+  <circle cx="256" cy="256" r="154" stroke="url(#ring)" stroke-width="18" stroke-dasharray="680 96" stroke-linecap="round" />
+  <circle cx="256" cy="256" r="110" stroke="#ffffff" stroke-opacity="0.18" stroke-width="4" />
+  <g stroke="url(#ring)" stroke-width="14" stroke-linecap="round">
+    <line x1="196" y1="232" x2="196" y2="280" />
+    <line x1="226" y1="196" x2="226" y2="316" />
+    <line x1="256" y1="168" x2="256" y2="344" />
+    <line x1="286" y1="208" x2="286" y2="304" />
+    <line x1="316" y1="236" x2="316" y2="276" />
+  </g>
+</svg>
