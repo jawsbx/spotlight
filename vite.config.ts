@@ -54,7 +54,7 @@ function spotlightLanCastPlugin(): Plugin {
         return;
       }
       const lanIp = detectLocalWifiIpv4();
-      const protocol = 'https';
+      const protocol = process.env.DISABLE_HTTPS === '1' ? 'http' : 'https';
       const receiverUrl = `${protocol}://${lanIp}:${port}/receiver.html`;
       res.setHeader('Content-Type', 'application/json');
       res.setHeader('Cache-Control', 'no-store');
@@ -146,13 +146,14 @@ function spotlightLanCastPlugin(): Plugin {
   };
 }
 
-const customHttps = resolveCustomHttps();
+const disableHttps = process.env.DISABLE_HTTPS === '1';
+const customHttps = disableHttps ? undefined : resolveCustomHttps();
 
 export default defineConfig({
   plugins: [
     react(),
     spotlightLanCastPlugin(),
-    ...(customHttps
+    ...(disableHttps || customHttps
       ? []
       : [
           basicSsl({
@@ -164,7 +165,8 @@ export default defineConfig({
       registerType: 'autoUpdate',
       devOptions: {
         enabled: true,
-        type: 'module',
+        type: 'classic',
+        navigateFallback: 'index.html',
       },
       includeAssets: [
         'icons/icon.svg',
@@ -172,6 +174,8 @@ export default defineConfig({
         'icons/icon-512.png',
         'icons/icon-maskable-512.png',
         'icons/apple-touch-icon.png',
+        'screenshots/desktop.png',
+        'screenshots/mobile.png',
       ],
       manifest: {
         id: '/',
@@ -182,10 +186,9 @@ export default defineConfig({
         theme_color: '#000000',
         background_color: '#000000',
         display: 'standalone',
-        display_override: ['window-controls-overlay', 'standalone', 'fullscreen'],
         orientation: 'any',
         scope: '/',
-        start_url: '/?source=pwa',
+        start_url: '/',
         categories: ['music', 'entertainment'],
         icons: [
           {
@@ -206,11 +209,21 @@ export default defineConfig({
             type: 'image/png',
             purpose: 'maskable',
           },
+        ],
+        screenshots: [
           {
-            src: '/icons/icon.svg',
-            sizes: 'any',
-            type: 'image/svg+xml',
-            purpose: 'any',
+            src: '/screenshots/desktop.png',
+            sizes: '1280x800',
+            type: 'image/png',
+            form_factor: 'wide',
+            label: 'Spotlight desktop kinetic lyrics room',
+          },
+          {
+            src: '/screenshots/mobile.png',
+            sizes: '720x1280',
+            type: 'image/png',
+            form_factor: 'narrow',
+            label: 'Spotlight mobile now-playing room',
           },
         ],
       },
@@ -247,12 +260,12 @@ export default defineConfig({
   server: {
     host: true,
     port: 5173,
-    https: customHttps ?? {},
+    ...(disableHttps ? {} : { https: customHttps ?? {} }),
   },
   preview: {
     host: true,
     port: 4173,
-    https: customHttps ?? {},
+    ...(disableHttps ? {} : { https: customHttps ?? {} }),
   },
   build: {
     rollupOptions: {

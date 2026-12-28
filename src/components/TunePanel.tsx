@@ -102,6 +102,9 @@ export function TunePanel({
   const [copiedLan, setCopiedLan] = useState(false);
   const [lanInfo, setLanInfo] = useState<LanCastInfo | null>(null);
   const [lanQrDataUrl, setLanQrDataUrl] = useState<string>('');
+  const [swStatus, setSwStatus] = useState<'checking' | 'active' | 'blocked'>(() =>
+    typeof navigator !== 'undefined' && 'serviceWorker' in navigator ? 'checking' : 'blocked',
+  );
 
   // Discover host Wi-Fi LAN IP & generate scannable QR code whenever Connect tab is opened
   useEffect(() => {
@@ -118,6 +121,18 @@ export function TunePanel({
         if (active) setLanQrDataUrl(url);
       });
     });
+
+    if ('serviceWorker' in navigator) {
+      void navigator.serviceWorker
+        .getRegistration()
+        .then((reg) => {
+          if (active) setSwStatus(reg ? 'active' : 'blocked');
+        })
+        .catch(() => {
+          if (active) setSwStatus('blocked');
+        });
+    }
+
     return () => {
       active = false;
     };
@@ -672,7 +687,18 @@ export function TunePanel({
 
               {/* PWA INSTALL & WAKE LOCK */}
               <div className="tune-group">
-                <span className="tune-label">Install as App (PWA)</span>
+                <div className="tune-label-row">
+                  <span className="tune-label">Install as App (PWA)</span>
+                  <span className="tune-value">
+                    {isStandalonePwa
+                      ? 'Installed'
+                      : swStatus === 'active'
+                        ? 'Ready ✓'
+                        : swStatus === 'blocked'
+                          ? 'Needs trusted cert'
+                          : 'Checking…'}
+                  </span>
+                </div>
                 {isStandalonePwa ? (
                   <p className="tune-hint">Running as installed Spotlight app.</p>
                 ) : canInstallPwa ? (
@@ -685,9 +711,16 @@ export function TunePanel({
                     <Download size={15} />
                     <span>Install Spotlight App</span>
                   </button>
+                ) : swStatus === 'blocked' ? (
+                  <p className="tune-hint">
+                    Chrome hides the URL-bar install icon on self-signed HTTPS certs. Run{' '}
+                    <code>npm run setup:https</code> (mkcert) for trusted HTTPS, or run{' '}
+                    <code>npm run dev:http</code> at <code>http://127.0.0.1:5173/</code>.
+                  </p>
                 ) : (
                   <p className="tune-hint">
-                    In Chrome, click the install icon in the address bar (or <strong>⋮ → Cast, save, and share → Install Spotlight</strong>). Use a trusted <code>mkcert</code> cert or hosted HTTPS so Chrome enables 1-click install.
+                    Click the install icon in Chrome&apos;s URL bar (or{' '}
+                    <strong>⋮ → Cast, save, and share → Install Spotlight</strong>).
                   </p>
                 )}
               </div>
