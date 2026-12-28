@@ -13,6 +13,7 @@ import {
   FALLBACK_PALETTE,
   processAlbumArt,
 } from './services/colorExtractor';
+import { fetchExtraArtworkForTrack, type ExtraArtItem } from './services/extraArtworkService';
 import {
   fetchLyricsForTrack,
   getCachedLyricsSync,
@@ -124,6 +125,26 @@ export function App() {
   const currentTrack: TrackInfo =
     sourceMode === 'spotify' && spotifyTrack ? spotifyTrack : DEMO_TRACKS[demoIndex];
 
+  // Additional official artwork (Spotify artist albums/singles + Cover Art Archive alternate editions)
+  const [extraArtState, setExtraArtState] = useState<{
+    trackId: string;
+    items: ExtraArtItem[];
+    index: number;
+  }>({ trackId: '', items: [], index: -1 });
+
+  const activeExtraArt =
+    extraArtState.trackId === currentTrack.id && extraArtState.index >= 0
+      ? extraArtState.items[extraArtState.index]
+      : null;
+
+  const displayTrack: TrackInfo = useMemo(
+    () => (activeExtraArt ? { ...currentTrack, artistArt: activeExtraArt.url } : currentTrack),
+    [currentTrack, activeExtraArt],
+  );
+
+  const extraArtCount =
+    extraArtState.trackId === currentTrack.id ? extraArtState.items.length : 0;
+
   const queue: TrackInfo[] = useMemo(() => {
     if (sourceMode === 'spotify' && spotifyTrack) return spotifyQueue;
     const upcoming: TrackInfo[] = [];
@@ -157,6 +178,12 @@ export function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [castStatus, setCastStatus] = useState(() => castService.getStatus());
   const [installEvent, setInstallEvent] = useState<BeforeInstallPromptEvent | null>(null);
+  const [isStandalonePwa] = useState<boolean>(
+    () =>
+      typeof window !== 'undefined' &&
+      (window.matchMedia('(display-mode: standalone)').matches ||
+        (navigator as Navigator & { standalone?: boolean }).standalone === true),
+  );
 
   const toastTimerRef = useRef<number | null>(null);
   const idleTimerRef = useRef<number | null>(null);
@@ -826,6 +853,31 @@ export function App() {
     [updateSettings],
   );
 
+  const handleCycleExtraArt = useCallback(() => {
+    setExtraArtState((prev) => {
+      if (prev.trackId !== currentTrack.id || prev.items.length === 0) return prev;
+      const nextIdx = prev.index + 1 >= prev.items.length ? -1 : prev.index + 1;
+      const label = nextIdx < 0 ? 'Primary artist portrait' : prev.items[nextIdx].label;
+      showToast(`Artwork: ${label}`);
+      return { ...prev, index: nextIdx };
+    });
+  }, [currentTrack.id, showToast]);
+
+  useEffect(() => {
+    castService.configureAppId(settings.castAppId);
+  }, [settings.castAppId]);
+
+  useEffect(() => {
+    let active = true;
+    void fetchExtraArtworkForTrack(currentTrack).then((items) => {
+      if (!active) return;
+      setExtraArtState({ trackId: currentTrack.id, items, index: -1 });
+    });
+    return () => {
+      active = false;
+    };
+  }, [currentTrack]);
+
   const handleToggleTune = useCallback(() => setTuneOpen((o) => !o), []);
   const handleCloseTune = useCallback(() => setTuneOpen(false), []);
 
@@ -866,7 +918,7 @@ export function App() {
       <main className="scene-stage">
         <SceneRenderer
           scene={resolvedScene}
-          track={currentTrack}
+          track={displayTrack}
           palette={palette}
           isPlaying={isPlaying}
           lyrics={lyrics}
@@ -911,7 +963,7 @@ export function App() {
         canControlVolume={effectiveCanControlVolume}
         queue={queue}
         tuneOpen={tuneOpen}
-        castConnected={castStatus.connected}
+        castConnected={castStatus.connected || castStatus.connectedLanScreens > 0}
         onTogglePlay={handleTogglePlay}
         onStop={handleStop}
         onRestart={handleRestart}
@@ -936,6 +988,9 @@ export function App() {
         deviceName={activeDeviceName}
         castStatus={castStatus}
         canInstallPwa={Boolean(installEvent)}
+        isStandalonePwa={isStandalonePwa}
+        extraArtCount={extraArtCount}
+        onCycleExtraArt={handleCycleExtraArt}
         onConnectSpotify={handleConnectSpotify}
         onDisconnectSpotify={handleDisconnectSpotify}
         onSwitchSourceMode={handleSwitchSourceMode}

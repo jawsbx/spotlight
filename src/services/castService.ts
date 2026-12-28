@@ -3,6 +3,22 @@ import type { CastSyncMessage } from '../types/spotlight';
 export const CAST_NAMESPACE = 'urn:x-cast:com.spotlight.nowplaying';
 export const BROADCAST_CHANNEL_NAME = 'spotlight-stage-sync-v1';
 
+export interface LanCastInfo {
+  lanIp: string;
+  port: number;
+  protocol: string;
+  receiverUrl: string;
+  connectedScreens: number;
+}
+
+export interface CastStatusSnapshot {
+  connected: boolean;
+  deviceName: string | null;
+  sdkReady: boolean;
+  devicesAvailable: boolean;
+  connectedLanScreens: number;
+}
+
 interface CastSessionLike {
   sendMessage: (namespace: string, message: unknown) => Promise<void>;
   getCastDevice?: () => { friendlyName?: string };
@@ -12,6 +28,7 @@ interface CastContextLike {
   setOptions: (opts: { receiverApplicationId: string; autoJoinPolicy: string }) => void;
   requestSession: () => Promise<void>;
   getCurrentSession: () => CastSessionLike | null;
+  getCastState?: () => string;
   endCurrentSession: (stopCasting: boolean) => void;
   addEventListener: (event: string, listener: () => void) => void;
 }
@@ -34,6 +51,7 @@ declare global {
         };
         CastContextEventType: {
           SESSION_STATE_CHANGED: string;
+          CAST_STATE_CHANGED?: string;
         };
         CastState?: Record<string, string>;
         CastReceiverContext?: {
@@ -57,8 +75,12 @@ declare global {
 class SpotlightCastService {
   private channel: BroadcastChannel | null = null;
   private initializedAppId: string | null = null;
+  private pendingAppId: string | undefined;
   private castSdkReady = false;
-  private listeners = new Set<(status: { connected: boolean; deviceName: string | null; sdkReady: boolean }) => void>();
+  private connectedLanScreens = 0;
+  private lastLanPostAt = 0;
+  private lanRelayAvailable = true;
+  private listeners = new Set<(status: CastStatusSnapshot) => void>();
 
   constructor() {
     if (typeof BroadcastChannel !== 'undefined') {
@@ -70,17 +92,27 @@ class SpotlightCastService {
       window.__onGCastApiAvailable = (isAvailable: boolean) => {
         prev?.(isAvailable);
         this.castSdkReady = isAvailable;
+        if (isAvailable) {
+          // Eagerly initialize Cast Sender SDK so Chrome immediately discovers Wi-Fi Chromecasts
+          this.initCastSender(this.pendingAppId);
+        }
         this.notifyListeners();
       };
       if (window.cast?.framework) {
         this.castSdkReady = true;
+        this.initCastSender(this.pendingAppId);
       }
     }
   }
 
-  public subscribe(
-    cb: (status: { connected: boolean; deviceName: string | null; sdkReady: boolean }) => void,
-  ): () => void {
+  public configureAppId(customAppId?: string): void {
+    this.pendingAppId = customAppId?.trim() || undefined;
+    if (this.castSdkReady) {
+      this.initCastSender(this.pendingAppId);
+    }
+  }
+
+  public subscribe(cb: (status: CastStatusSnapshot) => void): () => void {
     this.listeners.add(cb);
     cb(this.getStatus());
     return () => {
@@ -88,20 +120,34 @@ class SpotlightCastService {
     };
   }
 
-  public getStatus(): { connected: boolean; deviceName: string | null; sdkReady: boolean } {
+  public getStatus(): CastStatusSnapshot {
+    let connected = false;
+    let deviceName: string | null = null;
+    let devicesAvailable = false;
+
     try {
-      const session = window.cast?.framework?.CastContext.getInstance().getCurrentSession();
+      const ctx = window.cast?.framework?.CastContext.getInstance();
+      const session = ctx?.getCurrentSession();
+      const castState = ctx?.getCastState?.() ?? '';
+      devicesAvailable =
+        castState === 'NOT_CONNECTED' ||
+        castState === 'CONNECTING' ||
+        castState === 'CONNECTED';
       if (session) {
-        return {
-          connected: true,
-          deviceName: session.getCastDevice?.()?.friendlyName ?? 'Chromecast',
-          sdkReady: this.castSdkReady,
-        };
+        connected = true;
+        deviceName = session.getCastDevice?.()?.friendlyName ?? 'Chromecast';
       }
     } catch {
-      // Cast SDK not initialized yet
+      // Cast SDK not ready yet
     }
-    return { connected: false, deviceName: null, sdkReady: this.castSdkReady };
+
+    return {
+      connected,
+      deviceName,
+      sdkReady: this.castSdkReady,
+      devicesAvailable,
+      connectedLanScreens: this.connectedLanScreens,
+    };
   }
 
   private notifyListeners(): void {
@@ -127,6 +173,11 @@ class SpotlightCastService {
       ctx.addEventListener(window.cast.framework.CastContextEventType.SESSION_STATE_CHANGED, () => {
         this.notifyListeners();
       });
+      if (window.cast.framework.CastContextEventType.CAST_STATE_CHANGED) {
+        ctx.addEventListener(window.cast.framework.CastContextEventType.CAST_STATE_CHANGED, () => {
+          this.notifyListeners();
+        });
+      }
       this.initializedAppId = appId;
       this.notifyListeners();
       return true;
@@ -135,9 +186,33 @@ class SpotlightCastService {
     }
   }
 
-  public async requestCastSession(customAppId?: string): Promise<{ mode: 'cast' | 'second-screen'; message: string }> {
+  public async fetchLanCastInfo(): Promise<LanCastInfo | null> {
+    try {
+      const res = await fetch('/api/lan-info', { cache: 'no-store' });
+      if (!res.ok) {
+        this.lanRelayAvailable = false;
+        return null;
+      }
+      const info = (await res.json()) as LanCastInfo;
+      this.lanRelayAvailable = true;
+      if (info.connectedScreens !== this.connectedLanScreens) {
+        this.connectedLanScreens = info.connectedScreens;
+        this.notifyListeners();
+      }
+      return info;
+    } catch {
+      this.lanRelayAvailable = false;
+      return null;
+    }
+  }
+
+  public async requestCastSession(
+    customAppId?: string,
+  ): Promise<{ mode: 'cast' | 'second-screen'; message: string }> {
+    const hasCustomApp = Boolean(customAppId?.trim());
     const ok = this.initCastSender(customAppId);
-    if (ok && window.cast?.framework) {
+
+    if (ok && window.cast?.framework && hasCustomApp) {
       try {
         const ctx = window.cast.framework.CastContext.getInstance();
         await ctx.requestSession();
@@ -151,11 +226,14 @@ class SpotlightCastService {
       }
     }
 
-    // Fallback: open instant Second-Screen TV receiver view synced via BroadcastChannel
+    // If no Custom Cast App ID is registered yet, open synced Second-Screen TV stage
+    // (or guide user to Chrome Tab Cast / Wi-Fi QR code in Tune)
     this.openSecondScreenWindow();
     return {
       mode: 'second-screen',
-      message: 'Opened synced Second-Screen TV Stage (Cast SDK available in Chrome with Cast devices).',
+      message: hasCustomApp
+        ? 'No Chromecast found on Wi-Fi — opened Second-Screen TV Stage'
+        : 'Opened synced TV Stage (scan Wi-Fi QR in Tune for other TVs/devices)',
     };
   }
 
@@ -165,21 +243,46 @@ class SpotlightCastService {
   }
 
   public broadcastState(payload: CastSyncMessage): void {
-    // 1. Instant local Second-Screen / TV window sync (<1ms)
+    // 1. Same-browser second window (<1ms)
     try {
       this.channel?.postMessage(payload);
     } catch {
       // Ignore closed channel
     }
 
-    // 2. Active Google Cast Receiver session sync
+    // 2. Active Google Cast Receiver session
     try {
       const session = window.cast?.framework?.CastContext.getInstance().getCurrentSession();
       if (session) {
         void session.sendMessage(CAST_NAMESPACE, payload);
       }
     } catch {
-      // Ignore Cast send failure if session closed
+      // Ignore Cast send failure
+    }
+
+    // 3. Same-Wi-Fi LAN SSE relay (feeds all TVs/tablets/phones on your home Wi-Fi!)
+    const now = performance.now();
+    if (this.lanRelayAvailable && now - this.lastLanPostAt > 400) {
+      this.lastLanPostAt = now;
+      void fetch('/api/lan-sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        keepalive: false,
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data: { connectedScreens?: number } | null) => {
+          if (data && typeof data.connectedScreens === 'number') {
+            if (data.connectedScreens !== this.connectedLanScreens) {
+              this.connectedLanScreens = data.connectedScreens;
+              this.notifyListeners();
+            }
+          }
+        })
+        .catch(() => {
+          // Hosted static deployment without local Node relay — skip quietly
+          this.lanRelayAvailable = false;
+        });
     }
   }
 }

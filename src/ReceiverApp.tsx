@@ -111,6 +111,29 @@ export function ReceiverApp() {
       };
     }
 
+    // Subscribe to Same-Wi-Fi LAN SSE relay so any TV/tablet/phone on the Wi-Fi syncs live!
+    let eventSource: EventSource | null = null;
+    if (typeof EventSource !== 'undefined') {
+      try {
+        eventSource = new EventSource('/api/lan-sync/stream');
+        eventSource.onmessage = (event) => {
+          try {
+            const parsed = JSON.parse(event.data) as CastSyncMessage;
+            if (parsed?.type === 'SPOTLIGHT_STATE') {
+              applyIncoming(parsed);
+            }
+          } catch {
+            // Ignore malformed keepalive frames
+          }
+        };
+        eventSource.onerror = () => {
+          // EventSource auto-reconnects if LAN server is temporarily unreachable
+        };
+      } catch {
+        // Ignore SSE unavailable
+      }
+    }
+
     const isChromecastDevice = /CrKey/i.test(navigator.userAgent);
     let scriptEl: HTMLScriptElement | null = null;
 
@@ -148,6 +171,7 @@ export function ReceiverApp() {
 
     return () => {
       scriptEl?.remove();
+      eventSource?.close();
       channel?.close();
     };
   }, []);

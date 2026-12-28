@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import QRCode from 'qrcode';
 import {
   Cast,
   Check,
@@ -9,8 +10,10 @@ import {
   Mic,
   Monitor,
   Tv,
+  Wifi,
   X,
 } from 'lucide-react';
+import { castService, type CastStatusSnapshot, type LanCastInfo } from '../services/castService';
 import { getRedirectUri } from '../services/spotifyAuth';
 import type {
   AudioInputSource,
@@ -30,8 +33,11 @@ interface TunePanelProps {
   sourceMode: PlaybackSourceMode;
   spotifyConnected: boolean;
   deviceName: string;
-  castStatus: { connected: boolean; deviceName: string | null; sdkReady: boolean };
+  castStatus: CastStatusSnapshot;
   canInstallPwa: boolean;
+  isStandalonePwa: boolean;
+  extraArtCount: number;
+  onCycleExtraArt?: () => void;
   onConnectSpotify: () => void;
   onDisconnectSpotify: () => void;
   onSwitchSourceMode: (mode: PlaybackSourceMode) => void;
@@ -80,6 +86,9 @@ export function TunePanel({
   deviceName,
   castStatus,
   canInstallPwa,
+  isStandalonePwa,
+  extraArtCount,
+  onCycleExtraArt,
   onConnectSpotify,
   onDisconnectSpotify,
   onSwitchSourceMode,
@@ -90,6 +99,29 @@ export function TunePanel({
 }: TunePanelProps) {
   const [tab, setTab] = useState<TuneTab>('room');
   const [copiedUri, setCopiedUri] = useState(false);
+  const [copiedLan, setCopiedLan] = useState(false);
+  const [lanInfo, setLanInfo] = useState<LanCastInfo | null>(null);
+  const [lanQrDataUrl, setLanQrDataUrl] = useState<string>('');
+
+  // Discover host Wi-Fi LAN IP & generate scannable QR code whenever Connect tab is opened
+  useEffect(() => {
+    if (!open || tab !== 'connect') return;
+    let active = true;
+    void castService.fetchLanCastInfo().then((info) => {
+      if (!active || !info) return;
+      setLanInfo(info);
+      void QRCode.toDataURL(info.receiverUrl, {
+        width: 156,
+        margin: 1,
+        color: { dark: '#111216', light: '#F3EAD7' },
+      }).then((url) => {
+        if (active) setLanQrDataUrl(url);
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, [open, tab]);
 
   if (!open) return null;
 
@@ -100,6 +132,17 @@ export function TunePanel({
       await navigator.clipboard.writeText(redirectUri);
       setCopiedUri(true);
       setTimeout(() => setCopiedUri(false), 1800);
+    } catch {
+      // Ignore clipboard restriction
+    }
+  };
+
+  const handleCopyLanUrl = async () => {
+    if (!lanInfo?.receiverUrl) return;
+    try {
+      await navigator.clipboard.writeText(lanInfo.receiverUrl);
+      setCopiedLan(true);
+      setTimeout(() => setCopiedLan(false), 1800);
     } catch {
       // Ignore clipboard restriction
     }
@@ -184,6 +227,18 @@ export function TunePanel({
                   ))}
                 </div>
               </div>
+
+              {extraArtCount > 0 && onCycleExtraArt && (
+                <div className="tune-group">
+                  <button
+                    type="button"
+                    className="tune-secondary-btn"
+                    onClick={onCycleExtraArt}
+                  >
+                    Cycle Alternate Artwork ({extraArtCount} available)
+                  </button>
+                </div>
+              )}
 
               <div className="tune-group">
                 <span className="tune-label">Light</span>
@@ -411,6 +466,127 @@ export function TunePanel({
 
           {tab === 'connect' && (
             <>
+              {/* SAME-WI-FI LAN CASTING (ZERO REGISTRATION — WORKS ON ANY TV/TABLET/PHONE!) */}
+              <div className="tune-group">
+                <div className="tune-label-row">
+                  <span className="tune-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <Wifi size={14} /> Same-Wi-Fi TV &amp; Screens
+                  </span>
+                  <span className="tune-value">
+                    {castStatus.connectedLanScreens > 0
+                      ? `${castStatus.connectedLanScreens} live`
+                      : 'Ready'}
+                  </span>
+                </div>
+
+                {lanInfo ? (
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 12,
+                      padding: 12,
+                      borderRadius: 14,
+                      background: 'var(--panel-well)',
+                      border: '1px solid rgba(255,255,255,0.08)',
+                    }}
+                  >
+                    {lanQrDataUrl && (
+                      <img
+                        src={lanQrDataUrl}
+                        alt="Scan to open synced Spotlight TV screen on same Wi-Fi"
+                        style={{
+                          width: 82,
+                          height: 82,
+                          borderRadius: 8,
+                          flexShrink: 0,
+                          background: '#F3EAD7',
+                        }}
+                      />
+                    )}
+                    <div style={{ minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      <p className="tune-hint" style={{ color: 'var(--quiet)' }}>
+                        Scan or open on any TV, iPad, or phone on the same Wi-Fi for live sync:
+                      </p>
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        <input
+                          type="text"
+                          readOnly
+                          value={lanInfo.receiverUrl}
+                          className="tune-input"
+                          style={{ padding: '7px 9px', fontSize: '0.7rem' }}
+                          aria-label="Wi-Fi Receiver URL"
+                        />
+                        <button
+                          type="button"
+                          className="tune-mini-btn"
+                          style={{ padding: '7px 10px' }}
+                          onClick={handleCopyLanUrl}
+                          title="Copy Wi-Fi TV URL"
+                        >
+                          {copiedLan ? <Check size={14} /> : <Copy size={14} />}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="tune-hint">
+                    Run locally with <code>npm run dev</code> or <code>npm run preview</code> to enable automatic Same-Wi-Fi LAN TV sync.
+                  </p>
+                )}
+
+                <button
+                  id="btn-open-tv-stage"
+                  type="button"
+                  className="tune-secondary-btn"
+                  onClick={onOpenSecondScreen}
+                >
+                  <Tv size={15} />
+                  <span>Open Synced TV Window</span>
+                  <ExternalLink size={13} />
+                </button>
+              </div>
+
+              {/* GOOGLE CHROMECAST HARDWARE */}
+              <div className="tune-group">
+                <div className="tune-label-row">
+                  <span className="tune-label">Google Chromecast</span>
+                  <span className="tune-value">
+                    {castStatus.connected
+                      ? castStatus.deviceName
+                      : castStatus.devicesAvailable
+                        ? 'Devices found'
+                        : 'Chrome Cast'}
+                  </span>
+                </div>
+                <input
+                  type="text"
+                  value={settings.castAppId}
+                  onChange={(e) => onUpdateSettings({ castAppId: e.target.value })}
+                  placeholder="Optional Custom Cast Receiver App ID"
+                  className="tune-input"
+                />
+                <button
+                  id="btn-settings-cast"
+                  type="button"
+                  className="tune-primary-btn"
+                  onClick={onCastNow}
+                >
+                  <Cast size={15} />
+                  <span>
+                    {castStatus.connected
+                      ? `Casting to ${castStatus.deviceName}`
+                      : settings.castAppId.trim()
+                        ? 'Cast to Chromecast'
+                        : 'Launch TV Stage / Cast'}
+                  </span>
+                </button>
+                <p className="tune-hint">
+                  Tip: In Chrome, you can also click <strong>⋮ → Cast, save, and share → Cast…</strong> to cast any Chromecast on your Wi-Fi without registering an App ID.
+                </p>
+              </div>
+
+              {/* SPOTIFY CONNECTION */}
               <div className="tune-group">
                 <span className="tune-label">Music Source</span>
                 <div className="tune-segment">
@@ -494,38 +670,26 @@ export function TunePanel({
                 )}
               </div>
 
+              {/* PWA INSTALL & WAKE LOCK */}
               <div className="tune-group">
-                <span className="tune-label">Chromecast &amp; Second Screen</span>
-                <input
-                  type="text"
-                  value={settings.castAppId}
-                  onChange={(e) => onUpdateSettings({ castAppId: e.target.value })}
-                  placeholder="Optional Custom Cast Receiver App ID"
-                  className="tune-input"
-                />
-                <button
-                  id="btn-settings-cast"
-                  type="button"
-                  className="tune-primary-btn"
-                  onClick={onCastNow}
-                >
-                  <Cast size={15} />
-                  <span>
-                    {castStatus.connected
-                      ? `Casting to ${castStatus.deviceName}`
-                      : 'Cast to Chromecast'}
-                  </span>
-                </button>
-                <button
-                  id="btn-open-tv-stage"
-                  type="button"
-                  className="tune-secondary-btn"
-                  onClick={onOpenSecondScreen}
-                >
-                  <Tv size={15} />
-                  <span>Launch TV / Second-Screen Stage</span>
-                  <ExternalLink size={13} />
-                </button>
+                <span className="tune-label">Install as App (PWA)</span>
+                {isStandalonePwa ? (
+                  <p className="tune-hint">Running as installed Spotlight app.</p>
+                ) : canInstallPwa ? (
+                  <button
+                    id="btn-install-pwa"
+                    type="button"
+                    className="tune-primary-btn"
+                    onClick={onInstallPwa}
+                  >
+                    <Download size={15} />
+                    <span>Install Spotlight App</span>
+                  </button>
+                ) : (
+                  <p className="tune-hint">
+                    In Chrome, click the install icon in the address bar (or <strong>⋮ → Cast, save, and share → Install Spotlight</strong>). Use a trusted <code>mkcert</code> cert or hosted HTTPS so Chrome enables 1-click install.
+                  </p>
+                )}
               </div>
 
               <div className="tune-group">
@@ -547,17 +711,6 @@ export function TunePanel({
                   </button>
                 </div>
               </div>
-
-              {canInstallPwa && (
-                <button
-                  type="button"
-                  className="tune-secondary-btn"
-                  onClick={onInstallPwa}
-                >
-                  <Download size={15} />
-                  <span>Install Spotlight as App (PWA)</span>
-                </button>
-              )}
             </>
           )}
         </div>
