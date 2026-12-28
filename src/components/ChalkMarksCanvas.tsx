@@ -38,12 +38,12 @@ export function ChalkMarksCanvas({
 
     let width = window.innerWidth;
     let height = window.innerHeight;
-    let dpr = Math.min(window.devicePixelRatio || 1, 2);
+    let dpr = Math.min(window.devicePixelRatio || 1, 1.5);
 
     const resize = () => {
       width = window.innerWidth;
       height = window.innerHeight;
-      dpr = Math.min(window.devicePixelRatio || 1, 2);
+      dpr = Math.min(window.devicePixelRatio || 1, 1.5);
       canvas.width = Math.floor(width * dpr);
       canvas.height = Math.floor(height * dpr);
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -99,13 +99,15 @@ export function ChalkMarksCanvas({
     };
 
     const drawFrame = (now: number) => {
+      rafId = 0;
+      if (document.hidden) return;
       rafId = requestAnimationFrame(drawFrame);
 
       const { scene: activeScene, palette: pal, isPlaying: playing, bpm: trackBpm, marksLevel: level } =
         propsRef.current;
 
       // Stepped 10fps cadence for authentic analog chalk redraw feel
-      if (now - lastDraw < 95) return;
+      if (now - lastDraw < 100) return;
       lastDraw = now;
       if (playing) stepTick++;
 
@@ -125,11 +127,10 @@ export function ChalkMarksCanvas({
         ctx.lineJoin = 'round';
         ctx.beginPath();
 
-        const segs = 46;
+        const segs = 40;
         for (let i = 0; i <= segs; i++) {
           const t = i / segs;
           const y = t * height;
-          // Top = high frequencies (cymbals), mid = vocals, bottom = bass
           const bandIdx = Math.min(47, Math.floor((1 - t) * 40));
           const energyVal = bands[bandIdx];
           const leanX = seamBaseX + (t - 0.5) * (height * 0.036);
@@ -166,7 +167,7 @@ export function ChalkMarksCanvas({
               : `rgba(${pal.primaryRgb}, ${alpha * 1.1})`;
           ctx.lineWidth = rIdx % 2 === 0 ? 2.4 : 2.1;
           ctx.beginPath();
-          const pts = 64;
+          const pts = 56;
           for (let k = 0; k <= pts; k++) {
             const ang = (k / pts) * Math.PI * 2;
             const wobble = jitter(k + rIdx * 31, stepTick, 1.6);
@@ -226,10 +227,27 @@ export function ChalkMarksCanvas({
       }
     };
 
-    rafId = requestAnimationFrame(drawFrame);
+    const startLoop = () => {
+      if (!document.hidden && !rafId) {
+        rafId = requestAnimationFrame(drawFrame);
+      }
+    };
+
+    const onVisibility = () => {
+      if (document.hidden && rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      } else {
+        startLoop();
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibility);
+    startLoop();
 
     return () => {
-      cancelAnimationFrame(rafId);
+      if (rafId) cancelAnimationFrame(rafId);
+      document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('resize', resize);
     };
   }, []);

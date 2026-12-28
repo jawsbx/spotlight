@@ -1,7 +1,6 @@
 import type { PlaybackSnapshot, TrackInfo } from '../types/spotlight';
+import { idbGet, idbGetSync, idbSet } from './idbCache';
 import { getValidSpotifyAccessToken } from './spotifyAuth';
-
-const artistImageCache = new Map<string, string>();
 
 interface SpotifyTrackRaw {
   id: string;
@@ -15,7 +14,7 @@ interface SpotifyTrackRaw {
   };
 }
 
-function mapSpotifyTrack(raw: SpotifyTrackRaw, artistArt?: string): TrackInfo {
+function mapSpotifyTrack(raw: SpotifyTrackRaw, cachedArtistArt?: string): TrackInfo {
   const albumArt = raw.album.images[0]?.url ?? '';
   return {
     id: raw.id,
@@ -24,7 +23,7 @@ function mapSpotifyTrack(raw: SpotifyTrackRaw, artistArt?: string): TrackInfo {
     artistId: raw.artists[0]?.id,
     album: raw.album.name,
     albumArt,
-    artistArt: artistArt || albumArt,
+    artistArt: cachedArtistArt || albumArt,
     durationMs: raw.duration_ms,
     bpm: 112,
     vibeTag: 'Spotify Live',
@@ -37,7 +36,7 @@ async function spotifyFetch(path: string, init?: RequestInit): Promise<Response>
   if (!token) {
     throw new Error('SPOTIFY_UNAUTH');
   }
-  const res = await fetch(`https://api.spotify.com/v1${path}`, {
+  return fetch(`https://api.spotify.com/v1${path}`, {
     ...init,
     headers: {
       Authorization: `Bearer ${token}`,
@@ -45,37 +44,23 @@ async function spotifyFetch(path: string, init?: RequestInit): Promise<Response>
       ...(init?.headers ?? {}),
     },
   });
-  return res;
 }
 
-async function fetchArtistPortrait(artistId?: string): Promise<string | undefined> {
-  if (!artistId) return undefined;
-  const cached = artistImageCache.get(artistId);
-  if (cached) return cached;
-
-  try {
-    const res = await spotifyFetch(`/artists/${artistId}`);
-    if (!res.ok) return undefined;
-    const data = (await res.json()) as { images?: Array<{ url: string }> };
-    const url = data.images?.[0]?.url;
-    if (url) {
-      artistImageCache.set(artistId, url);
-      return url;
-    }
-  } catch {
-    // Non-fatal
-  }
-  return undefined;
-}
-
-export async function fetchSpotifyPlaybackState(): Promise<PlaybackSnapshot | null> {
+/**
+ * Ultra-fast non-blocking Spotify playback poll.
+ * Measures exact HTTP RTT via `performance.now()` and anchors `progress_ms`
+ * at the half-RTT midpoint WITHOUT blocking on `/artists` or `/queue`!
+ */
+export async function fetchSpotifyPlaybackFast(): Promise<PlaybackSnapshot | null> {
+  const reqStart = performance.now();
   const res = await spotifyFetch('/me/player');
-  if (res.status === 204) {
-    return null;
-  }
-  if (res.status === 401) {
-    throw new Error('SPOTIFY_UNAUTH');
-  }
+  const reqEnd = performance.now();
+  const rttMs = reqEnd - reqStart;
+  // Half-RTT midpoint gives accurate wall-clock timestamp when Spotify sampled progress_ms
+  const measuredAtPerfMs = reqStart + rttMs * 0.5;
+
+  if (res.status === 204) return null;
+  if (res.status === 401) throw new Error('SPOTIFY_UNAUTH');
   if (res.status === 429) {
     const retry = res.headers.get('Retry-After') ?? '3';
     throw new Error(`SPOTIFY_RATE_LIMIT:${retry}`);
@@ -97,45 +82,80 @@ export async function fetchSpotifyPlaybackState(): Promise<PlaybackSnapshot | nu
 
   if (!data.item) return null;
 
-  const artistArt = await fetchArtistPortrait(data.item.artists[0]?.id);
-  const track = mapSpotifyTrack(data.item, artistArt);
-
-  let queue: TrackInfo[] = [];
-  try {
-    const qRes = await spotifyFetch('/me/player/queue');
-    if (qRes.ok) {
-      const qData = (await qRes.json()) as { queue?: SpotifyTrackRaw[] };
-      queue = (qData.queue ?? []).slice(0, 8).map((item) => mapSpotifyTrack(item));
-    }
-  } catch {
-    // Queue lookup optional
-  }
-
+  const artistId = data.item.artists[0]?.id;
+  const cachedArtist = artistId ? idbGetSync<string>('artists', artistId) ?? undefined : undefined;
+  const track = mapSpotifyTrack(data.item, cachedArtist);
   const volume = data.device?.volume_percent ?? 70;
+
   return {
     track,
     isPlaying: data.is_playing,
     progressMs: data.progress_ms ?? 0,
     volume,
     isMuted: volume === 0,
-    queue,
     deviceName: data.device?.name ?? 'Spotify Connect',
     canControlVolume: data.device?.supports_volume !== false,
-    timestamp: performance.now(),
+    measuredAtPerfMs,
+    rttMs,
   };
+}
+
+/**
+ * Non-blocking artist portrait lookup backed by IndexedDB + L1 memory cache.
+ */
+export async function fetchArtistPortraitCached(artistId?: string): Promise<string | undefined> {
+  if (!artistId) return undefined;
+  const cached = await idbGet<string>('artists', artistId);
+  if (cached) return cached;
+
+  try {
+    const res = await spotifyFetch(`/artists/${artistId}`);
+    if (!res.ok) return undefined;
+    const data = (await res.json()) as { images?: Array<{ url: string }> };
+    const url = data.images?.[0]?.url;
+    if (url) {
+      void idbSet('artists', artistId, url);
+      return url;
+    }
+  } catch {
+    // Non-fatal
+  }
+  return undefined;
+}
+
+/**
+ * Decoupled Up Next queue fetch (never delays playback clock sync!).
+ */
+export async function fetchSpotifyQueue(): Promise<TrackInfo[]> {
+  try {
+    const res = await spotifyFetch('/me/player/queue');
+    if (!res.ok) return [];
+    const qData = (await res.json()) as { queue?: SpotifyTrackRaw[] };
+    return (qData.queue ?? []).slice(0, 8).map((item) => mapSpotifyTrack(item));
+  } catch {
+    return [];
+  }
 }
 
 export async function spotifyPlay(): Promise<void> {
   const res = await spotifyFetch('/me/player/play', { method: 'PUT' });
   if (!res.ok && res.status !== 204) {
-    throw new Error(res.status === 403 ? 'Spotify Premium is required for playback controls.' : 'Could not resume Spotify playback.');
+    throw new Error(
+      res.status === 403
+        ? 'Spotify Premium is required for playback controls.'
+        : 'Could not resume Spotify playback.',
+    );
   }
 }
 
 export async function spotifyPause(): Promise<void> {
   const res = await spotifyFetch('/me/player/pause', { method: 'PUT' });
   if (!res.ok && res.status !== 204) {
-    throw new Error(res.status === 403 ? 'Spotify Premium is required for playback controls.' : 'Could not pause Spotify playback.');
+    throw new Error(
+      res.status === 403
+        ? 'Spotify Premium is required for playback controls.'
+        : 'Could not pause Spotify playback.',
+    );
   }
 }
 

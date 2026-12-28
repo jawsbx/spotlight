@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import {
   Cast,
   Pause,
@@ -12,12 +12,12 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import { playbackClock } from '../engine/playbackClock';
 import type { ResolvedScene, TrackInfo } from '../types/spotlight';
 
 interface ControlsPillProps {
   scene: ResolvedScene;
   isPlaying: boolean;
-  progressMs: number;
   durationMs: number;
   volume: number;
   isMuted: boolean;
@@ -46,10 +46,93 @@ function formatTime(ms: number): string {
   return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
 
-export function ControlsPill({
+/**
+ * Isolated scrubber + timecode widget:
+ * - Updates the scrubber fill bar via GPU `transform: scaleX(...)` directly on a ref (0 React renders).
+ * - Updates the `1:04 of 3:34` time label ONLY once per integer second via `playbackClock.subscribeSecond`.
+ */
+const ScrubberReadout = memo(function ScrubberReadout({
+  durationMs,
+  onSeek,
+}: {
+  durationMs: number;
+  onSeek: (ms: number) => void;
+}) {
+  const fillRef = useRef<HTMLDivElement | null>(null);
+  const rangeRef = useRef<HTMLInputElement | null>(null);
+  const [displaySec, setDisplaySec] = useState(() => Math.floor(playbackClock.getProgressMs() / 1000));
+
+  useEffect(() => {
+    const syncSecond = () => {
+      const ms = playbackClock.getProgressMs();
+      setDisplaySec(Math.floor(ms / 1000));
+      if (rangeRef.current) {
+        rangeRef.current.value = String(Math.floor(ms));
+      }
+    };
+    const syncBar = () => {
+      if (fillRef.current) {
+        const ratio = Math.max(0, Math.min(1, playbackClock.getProgressRatio()));
+        fillRef.current.style.transform = `scaleX(${ratio.toFixed(4)})`;
+      }
+    };
+
+    syncSecond();
+    syncBar();
+
+    const unsubSec = playbackClock.subscribeSecond(syncSecond);
+    const unsubState = playbackClock.subscribeState(() => {
+      syncSecond();
+      syncBar();
+    });
+
+    // Lightweight 100ms GPU scaleX bar sweep (zero React state, zero layout reflow)
+    const barTimer = window.setInterval(() => {
+      if (!document.hidden && playbackClock.getState().isPlaying) {
+        syncBar();
+      }
+    }, 100);
+
+    return () => {
+      unsubSec();
+      unsubState();
+      window.clearInterval(barTimer);
+    };
+  }, [durationMs]);
+
+  return (
+    <div className="pill-time-wrap">
+      <div className="pill-time-label">
+        {formatTime(displaySec * 1000)} <span>of {formatTime(durationMs)}</span>
+      </div>
+      <div className="pill-scrubber">
+        <div ref={fillRef} className="pill-scrubber-fill" />
+        <input
+          ref={rangeRef}
+          id="playback-scrubber"
+          type="range"
+          min={0}
+          max={Math.max(1000, durationMs)}
+          step={250}
+          defaultValue={Math.floor(playbackClock.getProgressMs())}
+          onChange={(e) => {
+            const nextMs = Number(e.target.value);
+            if (fillRef.current && durationMs > 0) {
+              fillRef.current.style.transform = `scaleX(${Math.min(1, nextMs / durationMs).toFixed(4)})`;
+            }
+            onSeek(nextMs);
+          }}
+          className="pill-scrubber-input"
+          aria-label="Seek position"
+        />
+      </div>
+    </div>
+  );
+});
+
+export const ControlsPill = memo(function ControlsPill({
   scene,
   isPlaying,
-  progressMs,
   durationMs,
   volume,
   isMuted,
@@ -73,13 +156,11 @@ export function ControlsPill({
   const [queueOpen, setQueueOpen] = useState(false);
 
   const nextTrack = queue[0] ?? null;
-  const pct = durationMs > 0 ? Math.min(100, Math.max(0, (progressMs / durationMs) * 100)) : 0;
   const effectiveVol = isMuted ? 0 : volume;
   const isPaperMode = scene === 'collage';
 
   return (
     <>
-      {/* FLOATING MATTE-OBSIDIAN CONTROLS PILL (LEFT RAIL) */}
       <nav className="controls-pill" aria-label="Playback controls">
         <button
           id="btn-restart"
@@ -89,7 +170,7 @@ export function ControlsPill({
           title="Restart song (R)"
           aria-label="Restart song"
         >
-          <RotateCcw size={15} />
+          <RotateCcw size={14} />
         </button>
 
         <button
@@ -100,7 +181,7 @@ export function ControlsPill({
           title="Previous track (←)"
           aria-label="Previous track"
         >
-          <SkipBack size={16} />
+          <SkipBack size={15} />
         </button>
 
         <button
@@ -112,9 +193,9 @@ export function ControlsPill({
           aria-label={isPlaying ? 'Pause' : 'Play'}
         >
           {isPlaying ? (
-            <Pause size={17} fill="currentColor" />
+            <Pause size={16} fill="currentColor" />
           ) : (
-            <Play size={17} fill="currentColor" style={{ marginLeft: 2 }} />
+            <Play size={16} fill="currentColor" style={{ marginLeft: 2 }} />
           )}
         </button>
 
@@ -126,7 +207,7 @@ export function ControlsPill({
           title="Stop and reset (S)"
           aria-label="Stop playback"
         >
-          <Square size={13} fill="currentColor" />
+          <Square size={12} fill="currentColor" />
         </button>
 
         <button
@@ -137,7 +218,7 @@ export function ControlsPill({
           title="Skip track (→)"
           aria-label="Skip track"
         >
-          <SkipForward size={16} />
+          <SkipForward size={15} />
         </button>
 
         <button
@@ -148,7 +229,7 @@ export function ControlsPill({
           title="Tune room & settings (T)"
           aria-label="Tune room and settings"
         >
-          <SlidersHorizontal size={16} />
+          <SlidersHorizontal size={15} />
         </button>
 
         <button
@@ -159,39 +240,16 @@ export function ControlsPill({
           title="Cast to Chromecast or launch TV stage"
           aria-label="Cast to another screen"
         >
-          <Cast size={15} />
+          <Cast size={14} />
         </button>
 
         <span className="pill-divider" aria-hidden="true" />
 
-        {/* Time & Interactive Scrubber ("1:04 of 3:34") */}
-        <div className="pill-time-wrap">
-          <div className="pill-time-label">
-            {formatTime(progressMs)} <span>of {formatTime(durationMs)}</span>
-          </div>
-          <div className="pill-scrubber">
-            <div className="pill-scrubber-fill" style={{ width: `${pct}%` }} />
-            <input
-              id="playback-scrubber"
-              type="range"
-              min={0}
-              max={Math.max(1000, durationMs)}
-              step={250}
-              value={Math.min(progressMs, durationMs)}
-              onChange={(e) => onSeek(Number(e.target.value))}
-              className="pill-scrubber-input"
-              aria-label="Seek position"
-            />
-          </div>
-        </div>
+        <ScrubberReadout durationMs={durationMs} onSeek={onSeek} />
 
         <span className="pill-divider" aria-hidden="true" />
 
-        {/* Volume Down / Visual Level Bars / Volume Up */}
-        <div
-          className="pill-volume-group"
-          style={{ opacity: canControlVolume ? 1 : 0.45 }}
-        >
+        <div className="pill-volume-group" style={{ opacity: canControlVolume ? 1 : 0.45 }}>
           <button
             id="btn-volume-down"
             type="button"
@@ -201,12 +259,13 @@ export function ControlsPill({
             aria-label="Volume down"
             disabled={!canControlVolume}
           >
-            {isMuted || effectiveVol === 0 ? <VolumeX size={15} /> : <Volume1 size={15} />}
+            {isMuted || effectiveVol === 0 ? <VolumeX size={14} /> : <Volume1 size={14} />}
           </button>
 
           <div
             className="pill-vol-bars"
-            title={`Volume ${effectiveVol}% (click mute or drag)`}
+            title={`Volume ${effectiveVol}% (drag or press M to mute)`}
+            onDoubleClick={onToggleMute}
           >
             {Array.from({ length: 7 }).map((_, idx) => {
               const threshold = ((idx + 1) / 7) * 100;
@@ -243,23 +302,11 @@ export function ControlsPill({
             aria-label="Volume up"
             disabled={!canControlVolume}
           >
-            <Volume2 size={15} />
-          </button>
-
-          <button
-            id="btn-volume-mute"
-            type="button"
-            className="pill-vol-pct"
-            onClick={onToggleMute}
-            title={isMuted ? 'Unmute (M)' : 'Mute (M)'}
-            disabled={!canControlVolume}
-          >
-            {effectiveVol}%
+            <Volume2 size={14} />
           </button>
         </div>
       </nav>
 
-      {/* BOTTOM-RIGHT UP NEXT WHISPER BADGE + EXPANDABLE QUEUE */}
       {nextTrack && (
         <div className="upnext-anchor">
           {queueOpen && (
@@ -279,7 +326,7 @@ export function ControlsPill({
                       setQueueOpen(false);
                     }}
                   >
-                    <img src={item.albumArt} alt={`${item.album} cover`} />
+                    <img src={item.albumArt} alt={`${item.album} cover`} decoding="async" />
                     <div className="queue-row-text">
                       <div className="queue-row-title">{item.title}</div>
                       <div className="queue-row-meta">
@@ -301,7 +348,7 @@ export function ControlsPill({
             title={`Up Next: ${nextTrack.title} by ${nextTrack.artist} (${nextTrack.album})`}
           >
             <div className="upnext-pill-thumb">
-              <img src={nextTrack.albumArt} alt={`${nextTrack.album} cover`} />
+              <img src={nextTrack.albumArt} alt={`${nextTrack.album} cover`} decoding="async" />
             </div>
             <div className="upnext-pill-copy">
               <span className="upnext-pill-label">Up Next</span>
@@ -315,4 +362,4 @@ export function ControlsPill({
       )}
     </>
   );
-}
+});

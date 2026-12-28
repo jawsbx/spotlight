@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState, type CSSProperties } from 'react';
-import { computeLyricState } from '../services/lyricsService';
+import { memo, useEffect, useState, type CSSProperties } from 'react';
+import { playbackClock } from '../engine/playbackClock';
+import { resolveLyricCursor } from '../services/lyricsService';
 import type {
   AlbumPalette,
   ChalkMarksLevel,
@@ -15,7 +16,6 @@ interface SceneRendererProps {
   track: TrackInfo;
   palette: AlbumPalette;
   isPlaying: boolean;
-  progressMs: number;
   lyrics: LyricsPayload;
   lyricStyle: LyricMotionStyle;
   syncOffsetMs: number;
@@ -33,27 +33,27 @@ const TIMING_PRESETS: Array<{ id: SyncPreset; label: string; offsetMs: number }>
   { id: 'delayed', label: 'Delayed', offsetMs: 650 },
 ];
 
-/**
- * 3-frame stop-motion chalk paths (A -> B -> A -> C at ~5fps) matching Halation's living chalk rim.
- */
 const CHALK_OUTLINE_FRAMES = [
   {
     cream: 'M 14 20 Q 190 9, 368 18 Q 379 225, 369 448 Q 186 458, 16 446 Q 6 226, 14 20 Z',
-    accent: 'M 8 28 Q 196 4, 376 24 M 378 86 Q 384 260, 373 440 M 332 456 Q 160 462, 12 450 M 5 390 Q 1 200, 10 48',
+    accent:
+      'M 8 28 Q 196 4, 376 24 M 378 86 Q 384 260, 373 440 M 332 456 Q 160 462, 12 450 M 5 390 Q 1 200, 10 48',
   },
   {
     cream: 'M 16 17 Q 195 13, 370 16 Q 376 230, 371 446 Q 192 454, 14 449 Q 9 230, 16 17 Z',
-    accent: 'M 11 22 Q 192 9, 374 20 M 381 94 Q 378 250, 376 444 M 324 452 Q 170 460, 16 446 M 8 380 Q 4 210, 13 42',
+    accent:
+      'M 11 22 Q 192 9, 374 20 M 381 94 Q 378 250, 376 444 M 324 452 Q 170 460, 16 446 M 8 380 Q 4 210, 13 42',
   },
   {
     cream: 'M 13 22 Q 186 11, 367 21 Q 380 220, 367 450 Q 188 456, 18 444 Q 4 220, 13 22 Z',
-    accent: 'M 7 25 Q 200 6, 377 27 M 375 82 Q 386 270, 370 438 M 338 458 Q 152 464, 10 452 M 4 396 Q 0 194, 9 54',
+    accent:
+      'M 7 25 Q 200 6, 377 27 M 375 82 Q 386 270, 370 438 M 338 458 Q 152 464, 10 452 M 4 396 Q 0 194, 9 54',
   },
 ];
 
 const FRAME_SEQ = [0, 1, 0, 2];
 
-function ChalkCutoutArt({
+const ChalkCutoutArt = memo(function ChalkCutoutArt({
   imageSrc,
   alt,
   palette,
@@ -71,7 +71,9 @@ function ChalkCutoutArt({
   useEffect(() => {
     if (!isPlaying || marksLevel === 'off') return;
     const id = window.setInterval(() => {
-      setSeqIdx((s) => (s + 1) % FRAME_SEQ.length);
+      if (!document.hidden) {
+        setSeqIdx((s) => (s + 1) % FRAME_SEQ.length);
+      }
     }, 200);
     return () => window.clearInterval(id);
   }, [isPlaying, marksLevel]);
@@ -81,7 +83,7 @@ function ChalkCutoutArt({
   return (
     <div className="cutout-frame">
       <div className="cutout-paper-rim">
-        <img src={imageSrc} alt={alt} />
+        <img src={imageSrc} alt={alt} decoding="async" />
       </div>
 
       {marksLevel !== 'off' && (
@@ -114,11 +116,8 @@ function ChalkCutoutArt({
       )}
     </div>
   );
-}
+});
 
-/**
- * Organic soft torn-paper edge SVG path (smooth long fiber curves, never blocky teeth)
- */
 const TORN_ALBUM_STRIP_PATH =
   'M 42 0 C 32 70, 50 135, 36 215 C 24 295, 48 370, 38 455 C 28 540, 52 620, 42 705 C 32 790, 54 880, 44 1000 L 76 1000 L 76 0 Z';
 const TORN_CREAM_EDGE_PATH =
@@ -126,12 +125,186 @@ const TORN_CREAM_EDGE_PATH =
 const TORN_IMAGE_CLIP_PATH =
   'M 70 0 C 61 78, 76 146, 63 224 C 52 302, 74 378, 65 464 C 56 548, 78 630, 68 714 C 58 798, 79 885, 70 1000 L 1000 1000 L 1000 0 Z';
 
-export function SceneRenderer({
+/**
+ * Isolated Words Theater that ONLY triggers a React render when
+ * `(activeLineIndex, activeWordIndex)` actually changes (~2–4 renders/sec instead of 60!).
+ */
+const WordsTheaterInner = memo(function WordsTheaterInner({
+  track,
+  lyrics,
+  lyricStyle,
+  syncOffsetMs,
+  upcomingLinesCount,
+  blurScale,
+  onSyncOffsetChange,
+  onSeekToMs,
+  showTimingWhisper,
+}: {
+  track: TrackInfo;
+  lyrics: LyricsPayload;
+  lyricStyle: LyricMotionStyle;
+  syncOffsetMs: number;
+  upcomingLinesCount: number;
+  blurScale: number;
+  onSyncOffsetChange?: (ms: number) => void;
+  onSeekToMs?: (ms: number) => void;
+  showTimingWhisper: boolean;
+}) {
+  const [cursor, setCursor] = useState<{ activeLineIndex: number; activeWordIndex: number }>(() =>
+    resolveLyricCursor(lyrics.lines, playbackClock.getProgressMs(), syncOffsetMs),
+  );
+
+  useEffect(() => {
+    const syncNow = () => {
+      const next = resolveLyricCursor(lyrics.lines, playbackClock.getProgressMs(), syncOffsetMs);
+      setCursor((prev) =>
+        prev.activeLineIndex === next.activeLineIndex && prev.activeWordIndex === next.activeWordIndex
+          ? prev
+          : next,
+      );
+    };
+
+    const kickoff = window.setTimeout(syncNow, 0);
+    const unsubState = playbackClock.subscribeState(syncNow);
+
+    // Lightweight 35ms edge watcher (only calls setCursor on discrete word/line transitions!)
+    const watcher = window.setInterval(() => {
+      if (document.hidden || !playbackClock.getState().isPlaying) return;
+      syncNow();
+    }, 35);
+
+    return () => {
+      window.clearTimeout(kickoff);
+      window.clearInterval(watcher);
+      unsubState();
+    };
+  }, [lyrics.lines, syncOffsetMs]);
+
+  const activeIndex = cursor.activeLineIndex;
+  const activeWordIndex = cursor.activeWordIndex;
+  const activeLine = activeIndex >= 0 ? lyrics.lines[activeIndex] : null;
+  const prevLine = activeIndex > 0 ? lyrics.lines[activeIndex - 1] : null;
+  const upcomingLines =
+    activeIndex >= 0 && upcomingLinesCount > 0
+      ? lyrics.lines.slice(activeIndex + 1, activeIndex + 1 + upcomingLinesCount)
+      : [];
+
+  const activePreset: SyncPreset | null =
+    syncOffsetMs <= -250 ? 'ahead' : syncOffsetMs >= 250 ? 'delayed' : syncOffsetMs === 0 ? 'realtime' : null;
+
+  const words = activeLine?.words ?? [];
+  const isHeroWord = words.length === 1 && activeLine !== null && activeLine.text.length <= 10;
+  const isShortLine = words.length <= 3 && !isHeroWord;
+
+  return (
+    <section
+      className="words-theater"
+      aria-label="Synchronized lyrics"
+      style={{ '--lyric-blur-scale': blurScale } as CSSProperties}
+    >
+      {!activeLine ? (
+        <div>
+          <h1 className="cover-title">{track.title}</h1>
+          <p className="cover-artist" style={{ marginTop: 10 }}>
+            {lyrics.instrumental
+              ? `${track.artist} · Instrumental`
+              : lyrics.lines.length > 0
+                ? `${track.artist} · Intro`
+                : `${track.artist} · Listening for lyrics…`}
+          </p>
+        </div>
+      ) : (
+        <>
+          {prevLine && (
+            <button
+              type="button"
+              className="words-prev-line"
+              onClick={() => onSeekToMs?.(prevLine.timeMs)}
+              title="Jump to previous lyric"
+            >
+              {prevLine.text}
+            </button>
+          )}
+
+          <button
+            key={`${activeLine.timeMs}-${activeIndex}`}
+            type="button"
+            className={`words-active-line style-${lyricStyle} ${
+              isHeroWord ? 'is-hero-word' : isShortLine ? 'is-short' : ''
+            } is-halation-glow`}
+            onClick={() => onSeekToMs?.(activeLine.timeMs)}
+            aria-live="polite"
+          >
+            {words.map((word, idx) => {
+              const statusClass =
+                idx < activeWordIndex
+                  ? 'is-sung'
+                  : idx === activeWordIndex
+                    ? 'is-lit'
+                    : 'is-pending';
+              return (
+                <span key={`${activeIndex}-${idx}`} className={`word-token ${statusClass}`}>
+                  {word.text}
+                </span>
+              );
+            })}
+          </button>
+
+          {upcomingLines.length > 0 && (
+            <div className="words-upcoming-stack">
+              {upcomingLines.map((line, i) => (
+                <button
+                  key={`${line.timeMs}-${i}`}
+                  type="button"
+                  className={`words-upcoming-line depth-${Math.min(4, i + 1)}`}
+                  onClick={() => onSeekToMs?.(line.timeMs)}
+                  title="Jump to upcoming lyric"
+                >
+                  {line.text}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {showTimingWhisper && onSyncOffsetChange && (
+            <div className="words-timing-whisper" role="group" aria-label="Lyric timing mode">
+              {TIMING_PRESETS.map((preset) => (
+                <button
+                  key={preset.id}
+                  id={`lyric-preset-${preset.id}`}
+                  type="button"
+                  className={`timing-chip ${activePreset === preset.id ? 'is-active' : ''}`}
+                  onClick={() => onSyncOffsetChange(preset.offsetMs)}
+                >
+                  {preset.label}
+                </button>
+              ))}
+              <span
+                style={{
+                  fontSize: '0.72rem',
+                  color: 'var(--quiet-dim)',
+                  fontFamily: 'var(--font-mono)',
+                }}
+              >
+                {syncOffsetMs === 0
+                  ? '0ms'
+                  : syncOffsetMs < 0
+                    ? `${syncOffsetMs}ms lead`
+                    : `+${syncOffsetMs}ms delay`}
+              </span>
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  );
+});
+
+export const SceneRenderer = memo(function SceneRenderer({
   scene,
   track,
   palette,
   isPlaying,
-  progressMs,
   lyrics,
   lyricStyle,
   syncOffsetMs,
@@ -142,14 +315,6 @@ export function SceneRenderer({
   onSeekToMs,
   showTimingWhisper = true,
 }: SceneRendererProps) {
-  const { activeIndex, lineProgress } = useMemo(
-    () => computeLyricState(lyrics.lines, progressMs, syncOffsetMs),
-    [lyrics.lines, progressMs, syncOffsetMs],
-  );
-
-  const activePreset: SyncPreset | null =
-    syncOffsetMs <= -250 ? 'ahead' : syncOffsetMs >= 250 ? 'delayed' : syncOffsetMs === 0 ? 'realtime' : null;
-
   const artistImg = track.artistArt || track.albumArt;
   const isLongTitle = track.title.length > 20;
 
@@ -170,23 +335,15 @@ export function SceneRenderer({
           </p>
         </div>
 
-        {/* Full-height torn-paper album cover filling the right half */}
         <div className="cover-torn-stage" aria-label={`${track.album} album art`}>
-          <svg
-            className="cover-torn-svg"
-            viewBox="0 0 1000 1000"
-            preserveAspectRatio="none"
-          >
+          <svg className="cover-torn-svg" viewBox="0 0 1000 1000" preserveAspectRatio="none">
             <defs>
               <clipPath id="spotlight-torn-cover-clip">
                 <path d={TORN_IMAGE_CLIP_PATH} />
               </clipPath>
             </defs>
-            {/* Vivid album-colour backing strip along the tear */}
             <path d={TORN_ALBUM_STRIP_PATH} fill={palette.primary} />
-            {/* Warm cream deckle paper fibre edge */}
             <path d={TORN_CREAM_EDGE_PATH} fill="#F3EAD7" />
-            {/* Full-bleed album print clipped smoothly inside the cream paper edge */}
             <image
               href={track.albumArt}
               x="56"
@@ -199,11 +356,10 @@ export function SceneRenderer({
           </svg>
         </div>
 
-        {/* Playful editorial artist portrait cutout sticker */}
         {track.artistArt && track.artistArt !== track.albumArt && marksLevel !== 'off' && (
           <div className="cover-artist-peek" aria-label={`${track.artist} portrait`}>
             <div className="cover-artist-peek-rim">
-              <img src={artistImg} alt={`${track.artist} portrait`} />
+              <img src={artistImg} alt={`${track.artist} portrait`} decoding="async" />
             </div>
           </div>
         )}
@@ -212,118 +368,19 @@ export function SceneRenderer({
   }
 
   if (scene === 'words') {
-    const activeLine = activeIndex >= 0 ? lyrics.lines[activeIndex] : null;
-    const prevLine = activeIndex > 0 ? lyrics.lines[activeIndex - 1] : null;
-    const upcomingLines =
-      activeIndex >= 0 && upcomingLinesCount > 0
-        ? lyrics.lines.slice(activeIndex + 1, activeIndex + 1 + upcomingLinesCount)
-        : [];
-
-    const words = activeLine ? activeLine.text.split(/\s+/).filter(Boolean) : [];
-    const isHeroWord = words.length === 1 && activeLine && activeLine.text.length <= 10;
-    const isShortLine = words.length <= 3 && !isHeroWord;
-
-    // Determine word-by-word illumination based on lineProgress (0..100)
-    const activeWordIndex =
-      words.length > 0 ? Math.min(words.length - 1, Math.floor((lineProgress / 100) * words.length)) : 0;
-
     return (
-      <div
-        key="scene-words"
-        className="scene-layer words-scene"
-        style={{ '--lyric-blur-scale': blurScale } as CSSProperties}
-      >
-        <section className="words-theater" aria-label="Synchronized lyrics">
-          {!activeLine ? (
-            <div>
-              <h1 className="cover-title">{track.title}</h1>
-              <p className="cover-artist" style={{ marginTop: 10 }}>
-                {lyrics.instrumental
-                  ? `${track.artist} · Instrumental`
-                  : `${track.artist} · Listening for lyrics…`}
-              </p>
-            </div>
-          ) : (
-            <>
-              {prevLine && (
-                <button
-                  type="button"
-                  className="words-prev-line"
-                  onClick={() => onSeekToMs?.(prevLine.timeMs)}
-                  title="Jump to previous lyric"
-                >
-                  {prevLine.text}
-                </button>
-              )}
-
-              <button
-                key={`${activeLine.timeMs}-${activeIndex}`}
-                type="button"
-                className={`words-active-line style-${lyricStyle} ${
-                  isHeroWord ? 'is-hero-word' : isShortLine ? 'is-short' : ''
-                } is-halation-glow`}
-                onClick={() => onSeekToMs?.(activeLine.timeMs)}
-                aria-live="polite"
-              >
-                {words.map((word, idx) => {
-                  const statusClass =
-                    idx < activeWordIndex
-                      ? 'is-sung'
-                      : idx === activeWordIndex
-                        ? 'is-lit'
-                        : 'is-pending';
-                  return (
-                    <span
-                      key={`${activeIndex}-${idx}`}
-                      className={`word-token ${statusClass}`}
-                    >
-                      {word}
-                    </span>
-                  );
-                })}
-              </button>
-
-              {upcomingLines.length > 0 && (
-                <div className="words-upcoming-stack">
-                  {upcomingLines.map((line, i) => (
-                    <button
-                      key={`${line.timeMs}-${i}`}
-                      type="button"
-                      className={`words-upcoming-line depth-${Math.min(4, i + 1)}`}
-                      onClick={() => onSeekToMs?.(line.timeMs)}
-                      title="Jump to upcoming lyric"
-                    >
-                      {line.text}
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              {showTimingWhisper && onSyncOffsetChange && (
-                <div className="words-timing-whisper" role="group" aria-label="Lyric timing mode">
-                  {TIMING_PRESETS.map((preset) => (
-                    <button
-                      key={preset.id}
-                      id={`lyric-preset-${preset.id}`}
-                      type="button"
-                      className={`timing-chip ${activePreset === preset.id ? 'is-active' : ''}`}
-                      onClick={() => onSyncOffsetChange(preset.offsetMs)}
-                    >
-                      {preset.label}
-                    </button>
-                  ))}
-                  <span style={{ fontSize: '0.72rem', color: 'var(--quiet-dim)', fontFamily: 'var(--font-mono)' }}>
-                    {syncOffsetMs === 0
-                      ? '0ms'
-                      : syncOffsetMs < 0
-                        ? `${syncOffsetMs}ms lead`
-                        : `+${syncOffsetMs}ms delay`}
-                  </span>
-                </div>
-              )}
-            </>
-          )}
-        </section>
+      <div key="scene-words" className="scene-layer words-scene">
+        <WordsTheaterInner
+          track={track}
+          lyrics={lyrics}
+          lyricStyle={lyricStyle}
+          syncOffsetMs={syncOffsetMs}
+          upcomingLinesCount={upcomingLinesCount}
+          blurScale={blurScale}
+          onSyncOffsetChange={onSyncOffsetChange}
+          onSeekToMs={onSeekToMs}
+          showTimingWhisper={showTimingWhisper}
+        />
 
         <div className="words-art-right">
           <ChalkCutoutArt
@@ -345,6 +402,7 @@ export function SceneRenderer({
           src={track.albumArt}
           alt={`${track.album} full artwork`}
           className="collage-bg-photo"
+          decoding="async"
         />
 
         <div className="collage-center-cutout">
@@ -357,7 +415,6 @@ export function SceneRenderer({
           />
         </div>
 
-        {/* Torn cream paper caption scrap (exact Halation 6-Collage.jpg signature detail) */}
         <div className="collage-title-scrap">
           <h1 className="collage-scrap-title">{track.title}</h1>
           <p className="collage-scrap-artist">
@@ -368,7 +425,6 @@ export function SceneRenderer({
     );
   }
 
-  // VINYL SCENE (Clean editorial cut-paper sleeve + grooved spinning disc)
   return (
     <div key="scene-vinyl" className="scene-layer vinyl-scene">
       <div className="cover-left-meta" style={{ width: '100%', paddingLeft: 0, marginTop: 0 }}>
@@ -388,13 +444,13 @@ export function SceneRenderer({
       <div className="vinyl-rig">
         <div className={`vinyl-disc-editorial ${isPlaying ? 'is-playing' : ''}`}>
           <div className="vinyl-disc-label">
-            <img src={artistImg} alt={`${track.artist} label`} />
+            <img src={artistImg} alt={`${track.artist} label`} decoding="async" />
           </div>
         </div>
         <div className="vinyl-sleeve-editorial">
-          <img src={track.albumArt} alt={`${track.album} sleeve`} />
+          <img src={track.albumArt} alt={`${track.album} sleeve`} decoding="async" />
         </div>
       </div>
     </div>
   );
-}
+});

@@ -341,7 +341,7 @@ export function TunePanel({
                       className="tune-mini-btn"
                       onClick={() =>
                         onUpdateSettings({
-                          syncOffsetMs: Math.max(-3000, settings.syncOffsetMs - 200),
+                          syncOffsetMs: Math.max(-3000, settings.syncOffsetMs - 150),
                         })
                       }
                     >
@@ -353,7 +353,7 @@ export function TunePanel({
                       className="tune-mini-btn"
                       onClick={() =>
                         onUpdateSettings({
-                          syncOffsetMs: Math.min(3000, settings.syncOffsetMs + 200),
+                          syncOffsetMs: Math.min(3000, settings.syncOffsetMs + 150),
                         })
                       }
                     >
@@ -385,6 +385,10 @@ export function TunePanel({
                     Delayed
                   </button>
                 </div>
+
+                <p className="tune-hint">
+                  Uses half-RTT clock anchoring + 80ms vocal lead. Tap <code>Earlier</code> if using Bluetooth speakers.
+                </p>
               </div>
 
               <div className="tune-group">

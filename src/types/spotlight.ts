@@ -26,10 +26,17 @@ export interface AlbumPalette {
   swatches: string[];
 }
 
+export interface LyricWord {
+  text: string;
+  startMs: number;
+  endMs: number;
+}
+
 export interface LyricLine {
   timeMs: number;
   endTimeMs: number;
   text: string;
+  words: LyricWord[];
 }
 
 export interface LyricsPayload {
@@ -61,10 +68,10 @@ export interface PlaybackSnapshot {
   progressMs: number;
   volume: number;
   isMuted: boolean;
-  queue: TrackInfo[];
   deviceName: string;
   canControlVolume: boolean;
-  timestamp: number;
+  measuredAtPerfMs: number;
+  rttMs: number;
 }
 
 export interface SpotlightSettings {

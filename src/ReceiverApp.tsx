@@ -1,21 +1,17 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ChalkMarksCanvas } from './components/ChalkMarksCanvas';
 import { HalationLightBorder } from './components/HalationLightBorder';
 import { SceneRenderer } from './components/SceneRenderer';
 import { DEMO_TRACKS } from './data/demoTracks';
+import { playbackClock } from './engine/playbackClock';
 import { BROADCAST_CHANNEL_NAME, CAST_NAMESPACE } from './services/castService';
 import {
   applyPaletteToDocument,
-  extractAlbumPalette,
   FALLBACK_PALETTE,
+  processAlbumArt,
 } from './services/colorExtractor';
-import { fetchLyricsForTrack } from './services/lyricsService';
-import type {
-  AlbumPalette,
-  CastSyncMessage,
-  LyricsPayload,
-  ResolvedScene,
-} from './types/spotlight';
+import { fetchLyricsForTrack, getCachedLyricsSync } from './services/lyricsService';
+import type { CastSyncMessage, LyricsPayload, ResolvedScene } from './types/spotlight';
 
 function formatClock(): string {
   const now = new Date();
@@ -32,7 +28,7 @@ export function ReceiverApp() {
     progressMs: 12000,
     sentAt: 0,
     palette: FALLBACK_PALETTE,
-    lyrics: { synced: false, lines: [], source: 'none' },
+    lyrics: getCachedLyricsSync(DEMO_TRACKS[0]) ?? { synced: false, lines: [], source: 'none' },
     nextTrack: DEMO_TRACKS[1],
     settings: {
       sceneMode: 'auto',
@@ -46,38 +42,59 @@ export function ReceiverApp() {
     },
   }));
 
-  const [progressMs, setProgressMs] = useState(state.progressMs);
+  const [backdropUrl, setBackdropUrl] = useState('');
   const [linked, setLinked] = useState(false);
   const [clockText, setClockText] = useState(formatClock);
-
-  const anchorMsRef = useRef(state.progressMs);
-  const anchorPerfRef = useRef(0);
+  const [resolvedScene, setResolvedScene] = useState<ResolvedScene>('words');
 
   const applyIncoming = (incoming: CastSyncMessage) => {
     const latencyCompensation = Math.max(0, Math.min(2000, Date.now() - incoming.sentAt));
-    const adjustedMs = incoming.isPlaying
-      ? incoming.progressMs + latencyCompensation
-      : incoming.progressMs;
-    anchorMsRef.current = adjustedMs;
-    anchorPerfRef.current = performance.now();
-    setProgressMs(adjustedMs);
+    playbackClock.syncExternal({
+      trackId: incoming.track.id,
+      durationMs: incoming.track.durationMs,
+      reportedProgressMs: incoming.progressMs + (incoming.isPlaying ? latencyCompensation : 0),
+      isPlaying: incoming.isPlaying,
+      measuredAtPerfMs: performance.now(),
+      rttMs: latencyCompensation,
+    });
     setState(incoming);
     setLinked(true);
     applyPaletteToDocument(incoming.palette);
   };
+
+  // Initialize standalone demo clock on mount
+  useEffect(() => {
+    playbackClock.reset({
+      trackId: DEMO_TRACKS[0].id,
+      durationMs: DEMO_TRACKS[0].durationMs,
+      progressMs: 12000,
+      isPlaying: true,
+    });
+  }, []);
 
   useEffect(() => {
     const id = window.setInterval(() => setClockText(formatClock()), 15_000);
     return () => window.clearInterval(id);
   }, []);
 
-  // Standalone hydration if opened before controller sends a heartbeat
+  // Pre-bake blurred backdrop via Web Worker
+  useEffect(() => {
+    let active = true;
+    void processAlbumArt(state.track.albumArt).then(({ palette, backdropUrl: url }) => {
+      if (!active) return;
+      setBackdropUrl(url);
+      if (!linked) {
+        applyPaletteToDocument(palette);
+        setState((prev) => ({ ...prev, palette }));
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [state.track.albumArt, linked]);
+
   useEffect(() => {
     if (linked) return;
-    void extractAlbumPalette(DEMO_TRACKS[0].albumArt).then((pal: AlbumPalette) => {
-      applyPaletteToDocument(pal);
-      setState((prev) => ({ ...prev, palette: pal }));
-    });
     void fetchLyricsForTrack(DEMO_TRACKS[0]).then((lyrics: LyricsPayload) => {
       setState((prev) => ({ ...prev, lyrics }));
     });
@@ -94,7 +111,6 @@ export function ReceiverApp() {
       };
     }
 
-    // Load Cast Receiver SDK ONLY on physical Chromecast hardware
     const isChromecastDevice = /CrKey/i.test(navigator.userAgent);
     let scriptEl: HTMLScriptElement | null = null;
 
@@ -122,7 +138,8 @@ export function ReceiverApp() {
         startCastReceiver();
       } else {
         scriptEl = document.createElement('script');
-        scriptEl.src = 'https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js';
+        scriptEl.src =
+          'https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js';
         scriptEl.async = true;
         scriptEl.onload = startCastReceiver;
         document.head.appendChild(scriptEl);
@@ -135,41 +152,40 @@ export function ReceiverApp() {
     };
   }, []);
 
+  // Coarse 1Hz auto-scene resolver (ZERO 60fps React re-renders!)
   useEffect(() => {
-    if (!state.isPlaying) return;
-    if (anchorPerfRef.current === 0) {
-      anchorPerfRef.current = performance.now();
-    }
-    let rafId = 0;
-    const tick = (now: number) => {
-      const next = Math.min(
-        state.track.durationMs,
-        anchorMsRef.current + (now - anchorPerfRef.current),
-      );
-      setProgressMs(next);
-      rafId = requestAnimationFrame(tick);
+    const evaluate = () => {
+      if (state.settings.sceneMode !== 'auto') {
+        setResolvedScene(state.settings.sceneMode);
+        return;
+      }
+      const hasLyrics = state.lyrics.lines.length > 0 && !state.lyrics.instrumental;
+      const ms = playbackClock.getProgressMs();
+      const next: ResolvedScene = !hasLyrics || ms < 7_000 ? 'cover' : 'words';
+      setResolvedScene((prev) => (prev === next ? prev : next));
     };
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, [state.isPlaying, state.track.durationMs]);
 
-  const resolvedScene: ResolvedScene = useMemo(() => {
-    if (state.settings.sceneMode !== 'auto') return state.settings.sceneMode;
-    const hasLyrics = state.lyrics.lines.length > 0 && !state.lyrics.instrumental;
-    if (!hasLyrics) return 'cover';
-    if (progressMs < 7_000) return 'cover';
-    return 'words';
-  }, [state.settings.sceneMode, state.lyrics.lines, state.lyrics.instrumental, progressMs]);
-
-  const progressRatio = state.track.durationMs > 0 ? progressMs / state.track.durationMs : 0;
+    const kickoff = window.setTimeout(evaluate, 0);
+    const unsubSec = playbackClock.subscribeSecond(evaluate);
+    const unsubState = playbackClock.subscribeState(evaluate);
+    return () => {
+      window.clearTimeout(kickoff);
+      unsubSec();
+      unsubState();
+    };
+  }, [state.settings.sceneMode, state.lyrics.lines, state.lyrics.instrumental]);
 
   return (
     <div className="music-room">
       <div className="room-backdrop" aria-hidden="true">
-        <div
-          className={`room-backdrop-art ${state.isPlaying ? 'is-playing' : ''}`}
-          style={{ backgroundImage: `url(${state.track.albumArt})` }}
-        />
+        {backdropUrl && (
+          <img
+            src={backdropUrl}
+            alt=""
+            className={`room-backdrop-art ${state.isPlaying ? 'is-playing' : ''}`}
+            decoding="async"
+          />
+        )}
       </div>
       <div
         className={`room-backdrop-scrim ${resolvedScene === 'collage' ? 'is-collage' : ''}`}
@@ -187,7 +203,6 @@ export function ReceiverApp() {
           track={state.track}
           palette={state.palette}
           isPlaying={state.isPlaying}
-          progressMs={progressMs}
           lyrics={state.lyrics}
           lyricStyle={state.settings.lyricStyle}
           syncOffsetMs={state.settings.syncOffsetMs}
@@ -210,7 +225,6 @@ export function ReceiverApp() {
         palette={state.palette}
         isPlaying={state.isPlaying}
         bpm={state.track.bpm}
-        progressRatio={progressRatio}
         styleMode={state.settings.lightStyle}
         intensity={state.settings.glowIntensity}
       />
@@ -219,7 +233,7 @@ export function ReceiverApp() {
         <div className="upnext-anchor">
           <div className={`upnext-pill ${resolvedScene === 'collage' ? 'is-paper' : ''}`}>
             <div className="upnext-pill-thumb">
-              <img src={state.nextTrack.albumArt} alt={`${state.nextTrack.album} cover`} />
+              <img src={state.nextTrack.albumArt} alt={`${state.nextTrack.album} cover`} decoding="async" />
             </div>
             <div className="upnext-pill-copy">
               <span className="upnext-pill-label">Up Next</span>
