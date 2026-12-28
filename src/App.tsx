@@ -1,10 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Cast, Disc3, SlidersHorizontal, Sparkles, Tv } from 'lucide-react';
-import { ArtworkStage } from './components/ArtworkStage';
-import { InteractiveEqBorder } from './components/InteractiveEqBorder';
-import { LyricsTheater } from './components/LyricsTheater';
-import { PlaybackDock } from './components/PlaybackDock';
-import { SettingsDrawer } from './components/SettingsDrawer';
+import { ChalkMarksCanvas } from './components/ChalkMarksCanvas';
+import { ControlsPill } from './components/ControlsPill';
+import { HalationLightBorder } from './components/HalationLightBorder';
+import { SceneRenderer } from './components/SceneRenderer';
+import { TunePanel } from './components/TunePanel';
 import { DEMO_TRACKS } from './data/demoTracks';
 import { audioEngine } from './services/audioEngine';
 import { castService } from './services/castService';
@@ -31,37 +30,31 @@ import {
 } from './services/spotifyAuth';
 import type {
   AlbumPalette,
-  ArtPattern,
   AudioInputSource,
   LyricsPayload,
   PlaybackSourceMode,
+  ResolvedScene,
   SpotlightSettings,
   TrackInfo,
 } from './types/spotlight';
 
-const SETTINGS_KEY = 'spotlight_settings_v1';
+const SETTINGS_KEY = 'spotlight_halation_settings_v2';
 
 const DEFAULT_SETTINGS: SpotlightSettings = {
-  artPattern: 'vinyl',
-  eqStyle: 'spikes',
-  eqIntensity: 1.0,
+  sceneMode: 'auto',
+  lightStyle: 'lap',
+  glowIntensity: 1.0,
+  marksLevel: 'full',
+  lyricStyle: 'rise',
   audioSource: 'auto',
   syncOffsetMs: 0,
-  upcomingLinesCount: 3,
+  upcomingLinesCount: 2,
   lyricBlurScale: 1.0,
-  karaokeSweep: true,
+  pinControls: true,
   keepAwake: true,
   spotifyClientId: import.meta.env.VITE_SPOTIFY_CLIENT_ID ?? '',
   castAppId: import.meta.env.VITE_CAST_APP_ID ?? '',
 };
-
-const QUICK_PATTERNS: Array<{ id: ArtPattern; label: string }> = [
-  { id: 'vinyl', label: 'Vinyl' },
-  { id: 'stage', label: 'Stage' },
-  { id: 'collage', label: 'Collage' },
-  { id: 'aura', label: 'Aura' },
-  { id: 'kaleido', label: 'Kaleido' },
-];
 
 function loadSettings(): SpotlightSettings {
   try {
@@ -71,6 +64,14 @@ function loadSettings(): SpotlightSettings {
   } catch {
     return DEFAULT_SETTINGS;
   }
+}
+
+function formatClock(): string {
+  const now = new Date();
+  let hours = now.getHours() % 12;
+  if (hours === 0) hours = 12;
+  const mins = now.getMinutes().toString().padStart(2, '0');
+  return `${hours}:${mins}`;
 }
 
 interface BeforeInstallPromptEvent extends Event {
@@ -85,10 +86,10 @@ export function App() {
   );
   const [spotifyConnected, setSpotifyConnected] = useState<boolean>(() => Boolean(loadStoredTokens()));
 
-  // Demo playback state
+  // Demo playback state (starts smoothly into Track 1 so Cover & Words feel alive immediately)
   const [demoIndex, setDemoIndex] = useState(0);
   const [isPlaying, setIsPlaying] = useState(true);
-  const [progressMs, setProgressMs] = useState(14_000);
+  const [progressMs, setProgressMs] = useState(2_500);
   const [volume, setVolume] = useState(74);
   const [isMuted, setIsMuted] = useState(false);
 
@@ -98,7 +99,6 @@ export function App() {
   const [deviceName, setDeviceName] = useState('Spotlight Studio Synth');
   const [canControlVolume, setCanControlVolume] = useState(true);
 
-  // Derived active track & queue
   const currentTrack: TrackInfo =
     sourceMode === 'spotify' && spotifyTrack ? spotifyTrack : DEMO_TRACKS[demoIndex];
 
@@ -113,17 +113,18 @@ export function App() {
     return upcoming;
   }, [sourceMode, spotifyTrack, spotifyQueue, demoIndex]);
 
-  // Dynamic visuals & lyrics state
+  // Dynamic album colour & synced lyrics state
   const [palette, setPalette] = useState<AlbumPalette>(FALLBACK_PALETTE);
   const [lyricsState, setLyricsState] = useState<{ trackId: string; payload: LyricsPayload }>({
     trackId: '',
     payload: { synced: false, lines: [], source: 'none' },
   });
   const lyrics = lyricsState.payload;
-  const lyricsLoading = lyricsState.trackId !== currentTrack.id;
 
-  // UI overlays & Cast/PWA state
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  // Room UI state
+  const [clockText, setClockText] = useState(formatClock);
+  const [tuneOpen, setTuneOpen] = useState(false);
+  const [pointerAwake, setPointerAwake] = useState(true);
   const [toast, setToast] = useState<string | null>(null);
   const [castStatus, setCastStatus] = useState(() => castService.getStatus());
   const [installEvent, setInstallEvent] = useState<BeforeInstallPromptEvent | null>(null);
@@ -132,12 +133,27 @@ export function App() {
   const anchorProgressRef = useRef(progressMs);
   const anchorTimeRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
+  const idleTimerRef = useRef<number | null>(null);
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
+
+  // Resolve Auto scene flow (Cover intro -> Words while singing -> Collage during instrumental breaks)
+  const resolvedScene: ResolvedScene = useMemo(() => {
+    if (settings.sceneMode !== 'auto') return settings.sceneMode;
+    const hasLyrics = lyrics.lines.length > 0 && !lyrics.instrumental;
+    if (!hasLyrics) {
+      return progressMs > 26_000 && Math.floor(progressMs / 26_000) % 2 === 1 ? 'collage' : 'cover';
+    }
+    if (progressMs < 7_000) return 'cover';
+    // Drift gently to Collage during instrumental tail or extended breaks
+    const lastLineEnd = lyrics.lines[lyrics.lines.length - 1]?.endTimeMs ?? currentTrack.durationMs;
+    if (progressMs > lastLineEnd + 2_000) return 'collage';
+    return 'words';
+  }, [settings.sceneMode, lyrics.lines, lyrics.instrumental, progressMs, currentTrack.durationMs]);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 2400);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 2200);
   }, []);
 
   const updateSettings = useCallback((patch: Partial<SpotlightSettings>) => {
@@ -158,6 +174,34 @@ export function App() {
     setProgressMs(ms);
   }, []);
 
+  // Live top-left room clock
+  useEffect(() => {
+    const id = window.setInterval(() => setClockText(formatClock()), 15_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  // Wake floating controls pill on mouse move / touch and fade after 3.2s idle
+  const wakeControls = useCallback(() => {
+    setPointerAwake(true);
+    if (idleTimerRef.current) window.clearTimeout(idleTimerRef.current);
+    idleTimerRef.current = window.setTimeout(() => {
+      setPointerAwake(false);
+    }, 3200);
+  }, []);
+
+  useEffect(() => {
+    const onActivity = () => wakeControls();
+    window.addEventListener('pointermove', onActivity, { passive: true });
+    window.addEventListener('pointerdown', onActivity, { passive: true });
+    const initial = window.setTimeout(() => setPointerAwake(false), 4500);
+    return () => {
+      window.clearTimeout(initial);
+      if (idleTimerRef.current) window.clearTimeout(idleTimerRef.current);
+      window.removeEventListener('pointermove', onActivity);
+      window.removeEventListener('pointerdown', onActivity);
+    };
+  }, [wakeControls]);
+
   // Complete Spotify OAuth PKCE callback if returning from Spotify sign-in
   useEffect(() => {
     void (async () => {
@@ -175,10 +219,9 @@ export function App() {
     })();
   }, [showToast, updateSettings]);
 
-  // Subscribe to Cast SDK availability & session status
+  // Subscribe to Cast SDK status & PWA install prompt
   useEffect(() => castService.subscribe(setCastStatus), []);
 
-  // Capture PWA beforeinstallprompt event
   useEffect(() => {
     const handler = (e: Event) => {
       e.preventDefault();
@@ -188,7 +231,7 @@ export function App() {
     return () => window.removeEventListener('beforeinstallprompt', handler);
   }, []);
 
-  // Screen Wake Lock management
+  // Screen Wake Lock
   useEffect(() => {
     const nav = navigator as Navigator & {
       wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
@@ -203,13 +246,10 @@ export function App() {
     const acquire = async () => {
       try {
         const sentinel = await nav.wakeLock!.request('screen');
-        if (cancelled) {
-          void sentinel.release();
-        } else {
-          wakeLockRef.current = sentinel;
-        }
+        if (cancelled) void sentinel.release();
+        else wakeLockRef.current = sentinel;
       } catch {
-        // Wake lock unavailable in background/iframe
+        // Ignore unavailable wakeLock
       }
     };
 
@@ -218,7 +258,6 @@ export function App() {
       if (document.visibilityState === 'visible') void acquire();
     };
     document.addEventListener('visibilitychange', onVis);
-
     return () => {
       cancelled = true;
       document.removeEventListener('visibilitychange', onVis);
@@ -227,7 +266,7 @@ export function App() {
     };
   }, [settings.keepAwake]);
 
-  // Extract vibrant album palette whenever artwork changes
+  // Extract vivid album palette & preload upcoming queue art/palettes for <1ms switches
   useEffect(() => {
     let active = true;
     void extractAlbumPalette(currentTrack.albumArt).then((pal) => {
@@ -240,7 +279,6 @@ export function App() {
     };
   }, [currentTrack.albumArt]);
 
-  // Preload upcoming queue artwork & warm palette cache for instant <1ms track transitions
   useEffect(() => {
     queue.slice(0, 3).forEach((upcoming) => {
       if (upcoming.albumArt) {
@@ -269,7 +307,7 @@ export function App() {
     };
   }, [currentTrack]);
 
-  // Sync Demo Web Audio Synthesizer with playback state
+  // Demo synthesizer audio sync
   useEffect(() => {
     audioEngine.setVolume(volume, isMuted);
   }, [volume, isMuted]);
@@ -282,7 +320,7 @@ export function App() {
     }
   }, [sourceMode, isPlaying, currentTrack.bpm, currentTrack.demoKey]);
 
-  // 60fps interpolated playback clock (sub-16ms latency for lyrics & scrubber)
+  // 60fps interpolated playback clock
   useEffect(() => {
     if (!isPlaying) return;
     anchorTimeRef.current = performance.now();
@@ -315,7 +353,7 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isPlaying, currentTrack.id, currentTrack.durationMs, sourceMode]);
 
-  // Adaptive low-latency Spotify Web API poller when in Spotify Live mode
+  // Adaptive low-latency Spotify Web API poller
   const pollSpotify = useCallback(async () => {
     if (sourceMode !== 'spotify' || !spotifyConnected) return;
     try {
@@ -338,55 +376,49 @@ export function App() {
       if (msg === 'SPOTIFY_UNAUTH') {
         setSpotifyConnected(false);
         setSourceMode('demo');
-        showToast('Spotify session expired — switched to Demo Mode');
+        showToast('Spotify session expired — switched to Demo Room');
       }
     }
   }, [sourceMode, spotifyConnected, setSyncedClock, showToast]);
 
   const activeDeviceName =
-    sourceMode === 'spotify' && spotifyConnected ? deviceName : 'Spotlight Studio Synth';
+    sourceMode === 'spotify' && spotifyConnected ? deviceName : 'Demo Room';
   const effectiveCanControlVolume =
     sourceMode === 'spotify' && spotifyConnected ? canControlVolume : true;
 
   useEffect(() => {
-    if (sourceMode !== 'spotify' || !spotifyConnected) {
-      return;
-    }
-
-    const kickoff = window.setTimeout(() => {
-      void pollSpotify();
-    }, 0);
+    if (sourceMode !== 'spotify' || !spotifyConnected) return;
+    const kickoff = window.setTimeout(() => void pollSpotify(), 0);
     const intervalMs = document.visibilityState === 'visible' ? (isPlaying ? 3000 : 6000) : 12000;
-    const timer = window.setInterval(() => {
-      void pollSpotify();
-    }, intervalMs);
-
+    const timer = window.setInterval(() => void pollSpotify(), intervalMs);
     return () => {
       window.clearTimeout(kickoff);
       window.clearInterval(timer);
     };
   }, [sourceMode, spotifyConnected, isPlaying, pollSpotify]);
 
-  // Broadcast live state to any open Chromecast or Second-Screen TV receiver
+  // Broadcast live room state to Chromecast & Second-Screen TV receiver
   useEffect(() => {
     const pushSync = () => {
       castService.broadcastState({
         type: 'SPOTLIGHT_STATE',
         track: currentTrack,
         isPlaying,
-        progressMs: anchorProgressRef.current + (isPlaying ? performance.now() - anchorTimeRef.current : 0),
+        progressMs:
+          anchorProgressRef.current + (isPlaying ? performance.now() - anchorTimeRef.current : 0),
         sentAt: Date.now(),
         palette,
         lyrics,
         nextTrack: queue[0] ?? null,
         settings: {
-          artPattern: settings.artPattern,
-          eqStyle: settings.eqStyle,
-          eqIntensity: settings.eqIntensity,
+          sceneMode: settings.sceneMode,
+          lightStyle: settings.lightStyle,
+          glowIntensity: settings.glowIntensity,
+          marksLevel: settings.marksLevel,
+          lyricStyle: settings.lyricStyle,
           syncOffsetMs: settings.syncOffsetMs,
           upcomingLinesCount: settings.upcomingLinesCount,
           lyricBlurScale: settings.lyricBlurScale,
-          karaokeSweep: settings.karaokeSweep,
         },
       });
     };
@@ -397,18 +429,15 @@ export function App() {
   }, [currentTrack, isPlaying, palette, lyrics, queue, settings]);
 
   // =========================================================================
-  // PLAYBACK COMMAND HANDLERS (DEMO + SPOTIFY LIVE)
+  // TRANSPORT & SETTINGS ACTIONS
   // =========================================================================
 
   const handleTogglePlay = useCallback(async () => {
     if (sourceMode === 'demo') {
       const next = !isPlaying;
       setIsPlaying(next);
-      if (next) {
-        audioEngine.startDemoSynth(currentTrack.bpm, currentTrack.demoKey ?? 'amber');
-      } else {
-        audioEngine.stopDemoSynth();
-      }
+      if (next) audioEngine.startDemoSynth(currentTrack.bpm, currentTrack.demoKey ?? 'amber');
+      else audioEngine.stopDemoSynth();
       return;
     }
 
@@ -445,7 +474,7 @@ export function App() {
 
   const handleRestart = useCallback(async () => {
     setSyncedClock(0);
-    showToast('Restarted track');
+    showToast('Restarted');
     if (sourceMode === 'demo') {
       setIsPlaying(true);
       audioEngine.startDemoSynth(currentTrack.bpm, currentTrack.demoKey ?? 'amber');
@@ -498,7 +527,7 @@ export function App() {
       await spotifyPrevious();
       setTimeout(() => void pollSpotify(), 500);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Could not go to previous track');
+      showToast(err instanceof Error ? err.message : 'Could not go back');
     }
   }, [progressMs, handleRestart, sourceMode, demoIndex, setSyncedClock, pollSpotify, showToast]);
 
@@ -521,7 +550,7 @@ export function App() {
       const clamped = Math.max(0, Math.min(100, Math.round(nextVol)));
       setVolume(clamped);
       setIsMuted(clamped === 0);
-      if (sourceMode === 'spotify' && canControlVolume) {
+      if (sourceMode === 'spotify' && effectiveCanControlVolume) {
         try {
           await spotifySetVolume(clamped);
         } catch (err) {
@@ -529,7 +558,7 @@ export function App() {
         }
       }
     },
-    [sourceMode, canControlVolume, showToast],
+    [sourceMode, effectiveCanControlVolume, showToast],
   );
 
   const handleVolumeStep = useCallback(
@@ -546,10 +575,10 @@ export function App() {
     const nextMuted = !isMuted;
     setIsMuted(nextMuted);
     showToast(nextMuted ? 'Muted' : `Volume ${volume}%`);
-    if (sourceMode === 'spotify' && canControlVolume) {
+    if (sourceMode === 'spotify' && effectiveCanControlVolume) {
       void spotifySetVolume(nextMuted ? 0 : volume);
     }
-  }, [isMuted, volume, sourceMode, canControlVolume, showToast]);
+  }, [isMuted, volume, sourceMode, effectiveCanControlVolume, showToast]);
 
   const handleSelectQueueTrack = useCallback(
     (track: TrackInfo) => {
@@ -568,11 +597,12 @@ export function App() {
     [sourceMode, setSyncedClock, handleNext],
   );
 
-  // Keyboard shortcuts for low-latency control
+  // Keyboard shortcuts (including 0-4 scene hotkeys & T for Tune)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+      wakeControls();
 
       if (e.code === 'Space') {
         e.preventDefault();
@@ -598,14 +628,33 @@ export function App() {
       } else if (e.key.toLowerCase() === 'm') {
         e.preventDefault();
         handleToggleMute();
+      } else if (e.key.toLowerCase() === 't') {
+        e.preventDefault();
+        setTuneOpen((o) => !o);
+      } else if (e.key === '0') {
+        updateSettings({ sceneMode: 'auto' });
+        showToast('Scene: Auto');
+      } else if (e.key === '1') {
+        updateSettings({ sceneMode: 'cover' });
+        showToast('Scene: Cover');
+      } else if (e.key === '2') {
+        updateSettings({ sceneMode: 'words' });
+        showToast('Scene: Words');
+      } else if (e.key === '3') {
+        updateSettings({ sceneMode: 'collage' });
+        showToast('Scene: Collage');
+      } else if (e.key === '4') {
+        updateSettings({ sceneMode: 'vinyl' });
+        showToast('Scene: Vinyl');
       } else if (e.key === 'Escape') {
-        setSettingsOpen(false);
+        setTuneOpen(false);
       }
     };
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    wakeControls,
     handleTogglePlay,
     handleNext,
     handlePrevious,
@@ -613,9 +662,10 @@ export function App() {
     handleRestart,
     handleStop,
     handleToggleMute,
+    updateSettings,
+    showToast,
   ]);
 
-  // Settings actions
   const handleConnectSpotify = async () => {
     try {
       await beginSpotifyLogin(settings.spotifyClientId);
@@ -633,12 +683,12 @@ export function App() {
 
   const handleSwitchSourceMode = (mode: PlaybackSourceMode) => {
     if (mode === 'spotify' && !spotifyConnected) {
-      setSettingsOpen(true);
-      showToast('Connect your Spotify account to enable Live Mode');
+      setTuneOpen(true);
+      showToast('Connect your Spotify account first');
       return;
     }
     setSourceMode(mode);
-    showToast(mode === 'spotify' ? 'Switched to Spotify Live' : 'Switched to Interactive Demo');
+    showToast(mode === 'spotify' ? 'Spotify Live' : 'Demo Room');
   };
 
   const handleChangeAudioSource = async (nextSource: AudioInputSource) => {
@@ -647,10 +697,10 @@ export function App() {
       updateSettings({ audioSource: nextSource });
       showToast(
         nextSource === 'auto'
-          ? 'EQ switched to Auto Sync'
+          ? 'Audio Beat: Auto'
           : nextSource === 'mic'
-            ? 'Live Microphone FFT active'
-            : 'Live Tab Audio FFT active',
+            ? 'Live Mic FFT active'
+            : 'Live Tab FFT active',
       );
     } catch (err) {
       updateSettings({ audioSource: 'auto' });
@@ -669,11 +719,8 @@ export function App() {
 
   const handleOpenSecondScreen = () => {
     const win = castService.openSecondScreenWindow();
-    if (!win) {
-      showToast('Allow popups or open /receiver.html in another window');
-    } else {
-      showToast('Launched synced TV / Second-Screen Stage');
-    }
+    if (!win) showToast('Allow popups or open /receiver.html in another window');
+    else showToast('Opened TV / Second-Screen Stage');
   };
 
   const handleInstallPwa = async () => {
@@ -686,140 +733,86 @@ export function App() {
     }
   };
 
+  const controlsVisible = settings.pinControls || pointerAwake || !isPlaying || tuneOpen;
+  const progressRatio = currentTrack.durationMs > 0 ? progressMs / currentTrack.durationMs : 0;
+
   return (
-    <div className="spotlight-shell">
-      {/* Living Atmospheric Album Aura + Film Grain */}
-      <div className="ambient-backdrop" aria-hidden="true">
+    <div className={`music-room ${controlsVisible ? 'controls-visible' : ''}`}>
+      {/* Blurred full-bleed cover underlay */}
+      <div className="room-backdrop" aria-hidden="true">
         <div
-          className={`ambient-artwork-layer ${isPlaying ? 'is-playing' : ''}`}
+          className={`room-backdrop-art ${isPlaying ? 'is-playing' : ''}`}
           style={{ backgroundImage: `url(${currentTrack.albumArt})` }}
         />
-        <div className="ambient-orb ambient-orb--primary" />
-        <div className="ambient-orb ambient-orb--secondary" />
       </div>
-      <div className="ambient-grain" aria-hidden="true" />
-      <div className="ambient-vignette" aria-hidden="true" />
-
-      {/* 60fps Interactive Audio-Spike & EQ Perimeter Border */}
-      <InteractiveEqBorder
-        palette={palette}
-        isPlaying={isPlaying}
-        bpm={currentTrack.bpm}
-        styleMode={settings.eqStyle}
-        intensity={settings.eqIntensity}
+      <div
+        className={`room-backdrop-scrim ${resolvedScene === 'collage' ? 'is-collage' : ''}`}
+        aria-hidden="true"
       />
+      <div className="room-grain" aria-hidden="true" />
 
-      {/* Transient Feedback HUD Toast */}
-      {toast && (
-        <div className="hud-toast" role="status" aria-live="polite">
-          <Sparkles size={15} style={{ color: 'var(--sp-highlight)' }} />
-          <span>{toast}</span>
-        </div>
-      )}
-
-      {/* TOP BAR */}
-      <header className="topbar">
-        <div className="topbar-left">
-          <div className="brand-mark">
-            <div className={`brand-orb ${isPlaying ? 'is-playing' : ''}`} aria-hidden="true">
-              <div className="brand-orb-bars">
-                <span />
-                <span />
-                <span />
-              </div>
-            </div>
-            <span className="brand-title">Spotlight</span>
-          </div>
-
-          <button
-            id="btn-source-indicator"
-            type="button"
-            className={`source-toggle ${sourceMode === 'spotify' ? 'is-spotify' : ''}`}
-            onClick={() => setSettingsOpen(true)}
-            title="Switch between Interactive Demo and Spotify Live"
-          >
-            <Disc3 size={13} />
-            <span>{sourceMode === 'spotify' ? `Spotify · ${activeDeviceName}` : 'Demo Stage'}</span>
-          </button>
-        </div>
-
-        {/* Quick Art Pattern Switcher */}
-        <nav className="topbar-center" aria-label="Artwork display pattern">
-          {QUICK_PATTERNS.map((p) => (
-            <button
-              key={p.id}
-              id={`pattern-chip-${p.id}`}
-              type="button"
-              className={`pattern-chip ${settings.artPattern === p.id ? 'is-active' : ''}`}
-              onClick={() => updateSettings({ artPattern: p.id })}
-            >
-              {p.label}
-            </button>
-          ))}
-        </nav>
-
-        <div className="topbar-right">
-          <button
-            id="btn-cast-topbar"
-            type="button"
-            className={`icon-pill-btn ${castStatus.connected ? 'is-active' : ''}`}
-            onClick={handleCastNow}
-            title="Cast to Chromecast or launch Second-Screen TV stage"
-          >
-            <Cast size={16} />
-            <span className="btn-label">
-              {castStatus.connected ? castStatus.deviceName : 'Cast'}
-            </span>
-          </button>
-
-          <button
-            id="btn-tv-mode"
-            type="button"
-            className="icon-pill-btn icon-pill-btn--square"
-            onClick={handleOpenSecondScreen}
-            title="Open full-screen TV / Second-Screen view"
-            aria-label="Open Second-Screen TV view"
-          >
-            <Tv size={16} />
-          </button>
-
-          <button
-            id="btn-open-settings"
-            type="button"
-            className={`icon-pill-btn ${settingsOpen ? 'is-active' : ''}`}
-            onClick={() => setSettingsOpen(true)}
-            title="Open Spotlight settings"
-          >
-            <SlidersHorizontal size={16} />
-            <span className="btn-label">Settings</span>
-          </button>
-        </div>
+      {/* Top-left aligned Clock Rail (zero navbar clutter) */}
+      <header className={`room-clock-rail ${resolvedScene === 'collage' ? 'is-paper' : ''}`}>
+        <time className="room-clock-text">{clockText}</time>
+        <button
+          id="btn-source-indicator"
+          type="button"
+          className="room-source-whisper"
+          onClick={() => setTuneOpen(true)}
+          title="Open Tune panel"
+        >
+          Spotlight · {activeDeviceName}
+        </button>
       </header>
 
-      {/* CENTER STAGE: VIBRANT ARTWORK + HIGH-BLUR KARAOKE LYRICS */}
-      <main className={`stage-main ${settings.artPattern === 'aura' ? 'is-aura-mode' : ''}`}>
-        <ArtworkStage
+      {/* Main Editorial Scene Stage (Cover / Words / Collage / Vinyl) */}
+      <main className="scene-stage">
+        <SceneRenderer
+          scene={resolvedScene}
           track={currentTrack}
           palette={palette}
-          pattern={settings.artPattern}
           isPlaying={isPlaying}
-        />
-
-        <LyricsTheater
-          lyrics={lyrics}
-          loading={lyricsLoading}
           progressMs={progressMs}
+          lyrics={lyrics}
+          lyricStyle={settings.lyricStyle}
           syncOffsetMs={settings.syncOffsetMs}
           upcomingLinesCount={settings.upcomingLinesCount}
           blurScale={settings.lyricBlurScale}
-          karaokeSweep={settings.karaokeSweep}
+          marksLevel={settings.marksLevel}
           onSyncOffsetChange={(ms) => updateSettings({ syncOffsetMs: ms })}
-          onSeekToMs={handleSeek}
+          onSeekToMs={(ms) => void handleSeek(ms)}
         />
       </main>
 
-      {/* BOTTOM DOCK: UP NEXT + QUICK TRANSPORT + VOLUME UP/DOWN */}
-      <PlaybackDock
+      {/* 10fps Stop-Motion Chalk Audio Seam, Beat Rings & Doodles */}
+      <ChalkMarksCanvas
+        scene={resolvedScene}
+        palette={palette}
+        isPlaying={isPlaying}
+        bpm={currentTrack.bpm}
+        marksLevel={settings.marksLevel}
+      />
+
+      {/* 60fps Optical Halation Perimeter Light & Audio Spikes Border */}
+      <HalationLightBorder
+        palette={palette}
+        isPlaying={isPlaying}
+        bpm={currentTrack.bpm}
+        progressRatio={progressRatio}
+        styleMode={settings.lightStyle}
+        intensity={settings.glowIntensity}
+      />
+
+      {/* Subtle Top-Center HUD Toast */}
+      {toast && (
+        <div className="room-toast" role="status" aria-live="polite">
+          {toast}
+        </div>
+      )}
+
+      {/* Floating Obsidian Controls Pill & Up Next Whisper Badge */}
+      <ControlsPill
+        scene={resolvedScene}
         isPlaying={isPlaying}
         progressMs={progressMs}
         durationMs={currentTrack.durationMs}
@@ -827,6 +820,8 @@ export function App() {
         isMuted={isMuted}
         canControlVolume={effectiveCanControlVolume}
         queue={queue}
+        tuneOpen={tuneOpen}
+        castConnected={castStatus.connected}
         onTogglePlay={() => void handleTogglePlay()}
         onStop={() => void handleStop()}
         onRestart={() => void handleRestart()}
@@ -836,13 +831,15 @@ export function App() {
         onVolumeChange={(v) => void handleVolumeChange(v)}
         onVolumeStep={handleVolumeStep}
         onToggleMute={handleToggleMute}
+        onToggleTune={() => setTuneOpen((o) => !o)}
+        onCastNow={() => void handleCastNow()}
         onSelectQueueTrack={handleSelectQueueTrack}
       />
 
-      {/* SETTINGS SLIDEOUT DRAWER */}
-      <SettingsDrawer
-        open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
+      {/* Halation-Style Tune Popover Panel */}
+      <TunePanel
+        open={tuneOpen}
+        onClose={() => setTuneOpen(false)}
         settings={settings}
         onUpdateSettings={updateSettings}
         sourceMode={sourceMode}

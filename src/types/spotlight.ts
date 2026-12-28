@@ -1,6 +1,11 @@
-export type ArtPattern = 'vinyl' | 'stage' | 'collage' | 'aura' | 'kaleido';
+export type SceneMode = 'auto' | 'cover' | 'words' | 'collage' | 'vinyl';
+export type ResolvedScene = 'cover' | 'words' | 'collage' | 'vinyl';
 
-export type EqBorderStyle = 'spikes' | 'wave' | 'prism' | 'minimal';
+export type LightBorderStyle = 'lap' | 'spikes' | 'wave' | 'still';
+
+export type ChalkMarksLevel = 'full' | 'light' | 'off';
+
+export type LyricMotionStyle = 'rise' | 'pop' | 'sweep';
 
 export type AudioInputSource = 'auto' | 'mic' | 'tab';
 
@@ -46,7 +51,6 @@ export interface TrackInfo {
   bpm: number;
   vibeTag: string;
   releaseYear?: string;
-  accentHint?: AlbumPalette;
   demoLrc?: string;
   demoKey?: 'amber' | 'emerald' | 'coastal' | 'crimson';
 }
@@ -64,14 +68,16 @@ export interface PlaybackSnapshot {
 }
 
 export interface SpotlightSettings {
-  artPattern: ArtPattern;
-  eqStyle: EqBorderStyle;
-  eqIntensity: number; // 0.3 to 1.6
+  sceneMode: SceneMode;
+  lightStyle: LightBorderStyle;
+  glowIntensity: number; // 0.35 to 1.6
+  marksLevel: ChalkMarksLevel;
+  lyricStyle: LyricMotionStyle;
   audioSource: AudioInputSource;
-  syncOffsetMs: number; // negative = ahead/sped up, 0 = real-time, positive = delayed
-  upcomingLinesCount: number; // 1, 2, 3, 5
+  syncOffsetMs: number; // negative = sped up / earlier, 0 = on time, positive = delayed
+  upcomingLinesCount: number; // 0 (focus), 1, 2, 4
   lyricBlurScale: number; // 0.3 to 1.8
-  karaokeSweep: boolean;
+  pinControls: boolean;
   keepAwake: boolean;
   spotifyClientId: string;
   castAppId: string;
@@ -88,12 +94,13 @@ export interface CastSyncMessage {
   nextTrack: TrackInfo | null;
   settings: Pick<
     SpotlightSettings,
-    | 'artPattern'
-    | 'eqStyle'
-    | 'eqIntensity'
+    | 'sceneMode'
+    | 'lightStyle'
+    | 'glowIntensity'
+    | 'marksLevel'
+    | 'lyricStyle'
     | 'syncOffsetMs'
     | 'upcomingLinesCount'
     | 'lyricBlurScale'
-    | 'karaokeSweep'
   >;
 }
